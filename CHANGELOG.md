@@ -21,6 +21,7 @@ All notable changes to SQLDataclass will be documented in this file.
   loaded rows.
 - **A discriminator value that matches no variant raises `ValueError`** on load
   instead of loading the union field as `None`.
+- **README benchmarks use 100k rows** (was 10k).
 
 ### Added
 
