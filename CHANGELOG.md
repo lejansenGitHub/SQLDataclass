@@ -2,6 +2,44 @@
 
 All notable changes to SQLDataclass will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+
+- **Loading hydrates like an ORM** — `load_all()`, `load_one()` and relationship
+  loading no longer validate rows. Values are trusted and set directly; fields
+  whose stored form differs from their annotation (enum in a string column,
+  model in JSON, `Annotated` validators such as `FillValueIfNone`) are converted
+  column-wise, one pydantic call per column per chunk of 1,000 rows. Only fields
+  that are provably final skip conversion. Measured at 100k × 20 rows:
+  `SQLDataclass` `load_all` 404 → 339 ms on SQLite and 376 → 246 ms on
+  PostgreSQL; `SQLModel` `load_all` 576 → 312 ms and 551 → 260 ms; still
+  faster than validating with 18 of 20 fields converted.
+- **Classes with validator methods validate on load automatically** —
+  `@field_validator`, `@model_validator`, `__post_init__`/`model_post_init` and
+  private attributes need the whole object, so such classes keep validating
+  loaded rows.
+- **A discriminator value that matches no variant raises `ValueError`** on load
+  instead of loading the union field as `None`.
+
+### Added
+
+- **`validate_on_load` class keyword** — `True` validates every loaded row,
+  `False` hydrates even classes with validator methods; inheritance children
+  follow their parent unless they set it themselves.
+- **`Field(convert_on_load=...)`** — overrides the automatic per-field
+  conversion decision.
+
+### Fixed
+
+- **Loaded `SQLModel` objects are complete `BaseModel` instances** — loading
+  used to set only the instance `__dict__`; attribute assignment, `==`,
+  `model_copy()`, `model_fields_set` and `model_dump(exclude_unset=True)`
+  raised `AttributeError` on loaded objects. They now get pydantic's internal
+  attributes with an empty `model_fields_set`, as in tiangolo's SQLModel.
+- **Single-table inheritance loading no longer calls the full `__init__`** per
+  row; it builds each subtype's rows in one call per chunk.
+
 ## [0.4.1] - 2026-11-18
 
 ### Changed

@@ -96,7 +96,9 @@ from sqlalchemy.types import TypeEngine
 # Pydantic dataclass configs
 # ---------------------------------------------------------------------------
 from sqldataclass.cy_function_helper import CyFunctionDetector
-from sqldataclass.query import _fast_construct
+from sqldataclass.loading import CHUNK_SIZE as _CHUNK_SIZE
+from sqldataclass.loading import build_one as _fast_construct
+from sqldataclass.loading import chunk_builder as _chunk_builder
 from sqldataclass.query import fetch_one as _fetch_one
 from sqldataclass.query import load_all as _load_all
 from sqldataclass.query import row_dicts as _row_dicts
@@ -252,6 +254,7 @@ class SAColumnInfo:
     server_default: Any = None
     sa_column_kwargs: dict[str, Any] | None = None
     server_managed: bool = False  # True ⇒ never write from Python; read back via RETURNING
+    convert_on_load: bool | None = None  # None ⇒ convert when the annotation is not what the column returns
 
 
 def _get_sa_info(field_info: FieldInfo) -> SAColumnInfo | None:
@@ -337,6 +340,7 @@ def Field(  # noqa: PLR0913  # many parameters required for SA column mapping
     sa_column_kwargs: dict[str, Any] | None = None,
     column: bool = True,
     server_managed: bool = False,  # exclude from all writes; populate via RETURNING
+    convert_on_load: bool | None = None,  # None ⇒ automatic; see query._needs_conversion
     # Pydantic params (passed through)
     alias: str | None = None,
     title: str | None = None,
@@ -356,6 +360,8 @@ def Field(  # noqa: PLR0913  # many parameters required for SA column mapping
     (``primary_key``, ``index``, ``unique``, ``foreign_key``, ``sa_type``).
     ``foreign_key`` takes a ``"table.column"`` string or a column object such
     as ``Team.c.id``, which also carries the target's schema.
+    ``convert_on_load`` overrides whether a loaded value is converted to the
+    field's annotation (automatic by default).
     """
     sa_info = SAColumnInfo(
         primary_key=primary_key,
@@ -368,6 +374,7 @@ def Field(  # noqa: PLR0913  # many parameters required for SA column mapping
         sa_column_kwargs=sa_column_kwargs,
         column=column,
         server_managed=server_managed,
+        convert_on_load=convert_on_load,
     )
 
     pydantic_kwargs: dict[str, Any] = {
@@ -898,9 +905,16 @@ def _hydrate_discriminated(
     base_data: dict[str, Any],
     rel: _ResolvedRelationship,
 ) -> Any:
-    """Hydrate a discriminated union relationship field."""
+    """Hydrate a discriminated union relationship field.
+
+    A discriminator value that matches no variant raises, so a stored value the
+    model doesn't know is never loaded as ``None``.
+    """
     disc_value = base_data.get(rel.discriminator)  # type: ignore[arg-type]  # discriminator is str at runtime
     active_type = _find_active_variant(rel.target_types, rel.discriminator, disc_value)  # type: ignore[arg-type]  # discriminator is str at runtime
+    if active_type is None and disc_value is not None:
+        msg = f"{rel.field_name}: discriminator {rel.discriminator}={disc_value!r} matches no variant"
+        raise ValueError(msg)
     if active_type is None or not hasattr(active_type, "__table__"):
         return None
     target_table: Table = active_type.__table__
@@ -1172,10 +1186,14 @@ def _reload_scalar_relationships(objects: list[Any], cls: Any, conn: Connection)
         target_table: Table = target_type.__table__
         target_pk = list(target_table.primary_key.columns)[0]
         query = sa_select(target_table).where(target_pk.in_(fk_values))
+        result = conn.execute(query)
+        keys = tuple(result.keys())
+        pk_position = keys.index(target_pk.name)
+        build = _chunk_builder(target_type, keys)
         targets_by_pk: dict[Any, Any] = {}
-        for row_dict in _row_dicts(conn.execute(query)):
-            pk_value = row_dict[target_pk.name]
-            targets_by_pk[pk_value] = _fast_construct(target_type, row_dict)
+        for rows in result.partitions(_CHUNK_SIZE):
+            for row, target in zip(rows, build(rows), strict=True):
+                targets_by_pk[row[pk_position]] = target
 
         # Assign to objects
         for obj in objects:
@@ -1248,10 +1266,14 @@ def _load_one_to_many(  # noqa: PLR0913  # relationship loading needs all contex
     query = sa_select(child_table).where(fk_col.in_(parent_pks))
     if order_by is not None and order_by in child_table.c:
         query = query.order_by(child_table.c[order_by])
+    result = conn.execute(query)
+    keys = tuple(result.keys())
+    fk_position = keys.index(fk_col.name)
+    build = _chunk_builder(child_type, keys)
     children_by_fk: dict[Any, list[Any]] = {}
-    for row_dict in _row_dicts(conn.execute(query)):
-        fk_value = row_dict[fk_col.name]
-        children_by_fk.setdefault(fk_value, []).append(_fast_construct(child_type, row_dict))
+    for rows in result.partitions(_CHUNK_SIZE):
+        for row, child in zip(rows, build(rows), strict=True):
+            children_by_fk.setdefault(row[fk_position], []).append(child)
 
     for pk_val, parent_list in pk_to_parents.items():
         children = children_by_fk.get(pk_val, [])
@@ -1344,12 +1366,14 @@ class SQLDataclassMeta(type):
         table: bool = False,
         versioned: bool = False,
         frozen: bool | None = None,
+        validate_on_load: bool | None = None,
         **kwargs: Any,
     ) -> type:
         # Base class itself — just create it normally
         if name == "SQLDataclass":
             cls = super().__new__(mcs, name, bases, namespace)
             cls.metadata = MetaData()  # type: ignore[attr-defined]  # SA table attrs set dynamically by metaclass
+            cls.__validate_on_load__ = None  # type: ignore[attr-defined]  # None ⇒ decided by loading.validates_on_load
             return cls
 
         # Enforce no cross-inheritance with SQLModel
@@ -1362,7 +1386,7 @@ class SQLDataclassMeta(type):
         sti_parent = _find_sti_parent(bases)
         if sti_parent is not None and not table:
             inherited: type = _build_sti_child(mcs, name, bases, namespace, sti_parent, frozen=frozen)
-            return inherited
+            return _with_load_mode(inherited, bases, validate_on_load)
 
         # Joined-table inheritance: table=True child of table=True parent (no discriminator)
         if table:
@@ -1372,7 +1396,7 @@ class SQLDataclassMeta(type):
                 _BUILDING.add(qualname)
                 try:
                     jti_child: type = _build_jti_child(mcs, name, bases, namespace, jti_parent, frozen=frozen)
-                    return jti_child
+                    return _with_load_mode(jti_child, bases, validate_on_load)
                 finally:
                     _BUILDING.discard(qualname)
 
@@ -1391,7 +1415,7 @@ class SQLDataclassMeta(type):
                 include=frozenset(include) if include is not None else None,
                 frozen=frozen,
             )
-            return response
+            return _with_load_mode(response, bases, validate_on_load)
 
         # Re-entry guard: pydantic_dataclass with slots=True internally calls
         # type(cls)(name, bases, ns) which re-enters this metaclass.
@@ -1411,9 +1435,22 @@ class SQLDataclassMeta(type):
                 frozen=bool(frozen),
                 **kwargs,
             )
-            return result
+            return _with_load_mode(result, bases, validate_on_load)
         finally:
             _BUILDING.discard(qualname)
+
+
+def _with_load_mode(cls: type, bases: tuple[type, ...], validate_on_load: bool | None) -> type:  # noqa: FBT001  # mirrors the class keyword
+    """Record ``validate_on_load`` on ``cls``; ``None`` takes the first value a base set explicitly.
+
+    Inheritance children are rebuilt without their parent in the MRO, so the
+    value is copied explicitly instead of relying on attribute lookup.
+    """
+    if validate_on_load is None:
+        inherited = (getattr(base, "__validate_on_load__", None) for base in bases)
+        validate_on_load = next((value for value in inherited if value is not None), None)
+    type.__setattr__(cls, "__validate_on_load__", validate_on_load)
+    return cls
 
 
 def _make_migration_validator(
@@ -2041,7 +2078,11 @@ def _get_engine(cls: Any) -> Engine:
 
 
 def _polymorphic_load(conn: Connection, query: Any, cls: type[_T]) -> list[_T]:
-    """Load rows, constructing the correct STI subtype for each row if applicable."""
+    """Load rows, constructing the correct STI subtype for each row if applicable.
+
+    Within each chunk, rows are grouped by subtype so every group is built in
+    one call, then put back in query order.
+    """
     sti_registry = getattr(cls, "__sqldataclass_sti_registry__", None)
     sti_column = getattr(cls, "__sqldataclass_sti_column__", None)
 
@@ -2049,11 +2090,21 @@ def _polymorphic_load(conn: Connection, query: Any, cls: type[_T]) -> list[_T]:
         # No STI — just construct cls for every row
         return _load_all(conn, query, cls)
 
-    # Polymorphic: pick the right subtype per row
+    result = conn.execute(query)
+    keys = tuple(result.keys())
+    discriminator_position = keys.index(sti_column)
     results: list[_T] = []
-    for row_dict in _row_dicts(conn.execute(query)):
-        target_cls = sti_registry.get(row_dict.get(sti_column), cls)
-        results.append(target_cls(**row_dict))
+    for rows in result.partitions(_CHUNK_SIZE):
+        positions_by_class: dict[type, list[int]] = {}
+        for position, row in enumerate(rows):
+            target_cls = sti_registry.get(row[discriminator_position], cls)
+            positions_by_class.setdefault(target_cls, []).append(position)
+        chunk: list[Any] = [None] * len(rows)
+        for target_cls, positions in positions_by_class.items():
+            instances = _chunk_builder(target_cls, keys)([rows[position] for position in positions])
+            for position, instance in zip(positions, instances, strict=True):
+                chunk[position] = instance
+        results.extend(chunk)
     return results
 
 

@@ -75,14 +75,18 @@ class SQLModel(pydantic.BaseModel):
     )
 
     metadata: ClassVar[MetaData] = MetaData()
+    __validate_on_load__: ClassVar[bool | None] = None  # None ⇒ decided by loading.validates_on_load
 
     def __init_subclass__(
         cls,
         table: bool = False,  # noqa: FBT001, FBT002  # bool flag required by class keyword syntax
         versioned: bool = False,  # noqa: FBT001, FBT002  # bool flag; override the contextvar via __migration_contextvar__ class attr
+        validate_on_load: bool | None = None,  # noqa: FBT001  # None inherits the parent's load mode
         **kwargs: Any,
     ) -> None:
         super().__init_subclass__(**kwargs)
+        if validate_on_load is not None:
+            cls.__validate_on_load__ = validate_on_load
 
         # Enforce no cross-inheritance with SQLDataclass
         for base in cls.__mro__:

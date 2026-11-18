@@ -4,7 +4,6 @@ from collections.abc import Generator
 from typing import Literal
 
 import pytest
-from pydantic import ValidationError
 from sqlalchemy import create_engine, insert
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import MultipleResultsFound
@@ -191,11 +190,10 @@ class TestRelationshipEdgeCases:
         self,
         conn: Connection,
     ) -> None:
-        """Row with discriminator value matching no variant raises ValidationError.
+        """Row with discriminator value matching no variant raises ValueError.
 
-        _hydrate_discriminated returns None for unknown discriminator values,
-        but pydantic rejects None for the required union field, raising
-        a ValidationError.
+        Loading hydrates without validation, so _hydrate_discriminated itself
+        rejects the unknown value instead of returning None for the union field.
         """
         conn.execute(
             insert(RecParticipant.__table__).values(
@@ -205,7 +203,7 @@ class TestRelationshipEdgeCases:
             ),
         )
 
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValueError, match="'wind' matches no variant"):
             RecParticipant.load_one(conn, where=RecParticipant.c.id == 1)
 
     def test_discriminated_union_with_three_variants(

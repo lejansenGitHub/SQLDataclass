@@ -544,6 +544,7 @@ class User(SQLDataclass, table=True):
 | `min_length`, `max_length` | `int` | Pydantic string validators |
 | `pattern` | `str` | Pydantic regex pattern |
 | `column` | `bool` | `False` = field exists on Python object but not in DB |
+| `convert_on_load` | `bool \| None` | Convert loaded values to the annotation; `None` (default) decides automatically, see [Loading from the database](#loading-from-the-database) |
 
 **Automatic type mapping:** Python types are mapped to SQLAlchemy column types automatically. Use `sa_type` only when you need to override the default.
 
@@ -625,6 +626,47 @@ class Config(SQLDataclass, table=True):
     key: str = Field(primary_key=True)
     value: str = ""
 ```
+
+## Loading from the database
+
+Like an ORM, `load_all()`, `load_one()` and relationship loading trust the database: rows are
+*hydrated* into objects without running pydantic validation, which makes loading about twice as
+fast as SQLAlchemy ORM (see [Performance](#performance)). Two mechanisms keep loaded objects
+equal to constructed ones.
+
+**Fields that need conversion are converted automatically.** A value that does not arrive from
+its column in its final form is validated against the field's annotation, once per column for
+each chunk of 1,000 rows:
+
+```python
+class Order(SQLDataclass, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    status: Status = Field(default=Status.NEW, sa_type=String)            # "new" → Status.NEW
+    note: Annotated[str | None, FillValueIfNone(default="")] = None       # NULL → ""
+    address: Address | None = Field(default=None, sa_type=JSON)           # dict → Address
+```
+
+Only fields that are provably final skip conversion: the natively mapped types (`int`, `float`,
+`str`, `bool`, `bytes`, `dict`, `datetime`, `date`, `time`, `Decimal`, `UUID`), optionally inside
+`Optional`, `NewType`, `Literal`, `list` or `dict`, without `Annotated` validators, and with no
+`sa_type` that returns another type. Everything else is converted. `Field(convert_on_load=False)`
+keeps the stored value as is, `Field(convert_on_load=True)` forces conversion.
+
+**Classes with validator methods are validated.** `@field_validator`, `@model_validator`,
+`__post_init__`/`model_post_init` and private attributes need the whole object, so such classes
+validate every loaded row instead of hydrating. The class keyword overrides that in both directions:
+
+```python
+class Audit(SQLDataclass, table=True, validate_on_load=True):   # always validate on load
+    ...
+
+class Hero(SQLDataclass, table=True, validate_on_load=False):   # hydrate; validators run on
+    ...                                                          # construction only
+```
+
+Inheritance children follow their parent's setting unless they pass `validate_on_load=` themselves.
+Hydrated `SQLModel` objects are complete `BaseModel` instances with an empty `model_fields_set`,
+as in tiangolo's SQLModel.
 
 ## Frozen models
 
