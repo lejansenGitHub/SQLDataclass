@@ -87,6 +87,7 @@ from sqlalchemy import Uuid as SAUuid
 from sqlalchemy import (
     delete as sa_delete,
 )
+from sqlalchemy import exc as sa_exc
 from sqlalchemy import select as sa_select
 from sqlalchemy import (
     update as sa_update,
@@ -2337,32 +2338,41 @@ def _jti_insert_many(klass: Any, objects: Sequence[Any], conn: Connection) -> No
 
 
 def _jti_update(klass: Any, values: dict[str, Any], conn: Connection, where: Any) -> int:
-    """Update a JTI child: route fields to the correct table in the ancestor chain."""
+    """Update a JTI child: find the matching PKs once, then update each table's columns on those rows.
+
+    Matching once keeps a ``where`` on an updated column from missing the tables updated after it.
+    Unknown keys raise like ``update()`` on a plain table.
+    """
     child_table: Table = klass.__table__
     ancestor_tables: tuple[Table, ...] = klass.__jti_ancestor_tables__
     all_tables = (*ancestor_tables, child_table)
     pk_name: str = list(ancestor_tables[0].primary_key.columns)[0].name
 
-    # Build PK subquery joining all tables
+    unknown_keys = set(values).difference(*(table.columns.keys() for table in all_tables))
+    if unknown_keys:
+        msg = f"Unconsumed column names: {', '.join(sorted(unknown_keys))}"
+        raise sa_exc.CompileError(msg)
+    if not values:
+        return 0
+
+    # Find matching PKs joining all tables
     joined: Any = all_tables[0]
     for i in range(1, len(all_tables)):
         prev_pk = list(all_tables[i - 1].primary_key.columns)[0]
         curr_pk = list(all_tables[i].primary_key.columns)[0]
         joined = joined.join(all_tables[i], prev_pk == curr_pk)
-    pk_subquery = sa_select(all_tables[0].c[pk_name]).select_from(joined)
+    find_query = sa_select(all_tables[0].c[pk_name]).select_from(joined)
     if where is not None:
-        pk_subquery = pk_subquery.where(where)
+        find_query = find_query.where(where)
+    pk_values = [row[0] for row in conn.execute(find_query)]
 
-    # Route values to the correct table and update
-    rowcount = 0
+    # Route values to the correct table and update the matched rows
     for table in all_tables:
-        table_col_names = {c.name for c in table.columns}
-        table_values = {k: v for k, v in values.items() if k in table_col_names}
+        table_values = {k: v for k, v in values.items() if k in table.columns}
         if table_values:
-            stmt = sa_update(table).values(table_values).where(table.c[pk_name].in_(pk_subquery))
-            rowcount = max(rowcount, conn.execute(stmt).rowcount)
-
-    return rowcount
+            for condition in _in_batches(table.c[pk_name], pk_values):
+                conn.execute(sa_update(table).values(table_values).where(condition))
+    return len(pk_values)
 
 
 def _jti_delete(klass: Any, conn: Connection, where: Any) -> int:

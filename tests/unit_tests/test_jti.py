@@ -7,6 +7,7 @@ from collections.abc import Generator
 import pytest
 from sqlalchemy import MetaData, create_engine
 from sqlalchemy.engine import Connection
+from sqlalchemy.exc import CompileError
 
 from sqldataclass import Field, SQLDataclass
 from tests.util.sqlite import LOWEST_SQLITE_PARAMETER_LIMIT, lower_sqlite_parameter_limit
@@ -392,6 +393,85 @@ def test_update_parent_fields(engine_and_connection: tuple[object, Connection]) 
     # --- Assert ---
     assert result is not None
     assert result.name == "Alicia"
+
+
+def test_update_where_on_an_updated_column_updates_every_table(
+    engine_and_connection: tuple[object, Connection],
+) -> None:
+    """A where on a parent column that is also updated still updates the child table's columns."""
+    engine, connection = engine_and_connection
+
+    class Person(SQLDataclass, table=True):
+        __tablename__ = "jti_persons_update_where_updated"
+        id: int | None = Field(default=None, primary_key=True)
+        name: str = ""
+
+    class Employee(Person, table=True):
+        __tablename__ = "jti_employees_update_where_updated"
+        department: str = ""
+
+    _create_tables(engine, Employee)
+    Employee(name="Alice", department="Eng").insert(connection)
+    Employee(name="Bob", department="Eng").insert(connection)
+
+    rowcount = Employee.update(
+        {"name": "Alice Smith", "department": "Sales"}, connection, where=Employee.c.name == "Alice"
+    )
+
+    rows = sorted((employee.name, employee.department) for employee in Employee.load_all(connection))
+
+    # --- Assert ---
+    assert rowcount == 1
+    assert rows == [("Alice Smith", "Sales"), ("Bob", "Eng")]
+
+
+def test_update_rejects_unknown_keys(engine_and_connection: tuple[object, Connection]) -> None:
+    """A misspelled key raises like update() on a plain table instead of updating nothing."""
+    engine, connection = engine_and_connection
+
+    class Person(SQLDataclass, table=True):
+        __tablename__ = "jti_persons_update_unknown"
+        id: int | None = Field(default=None, primary_key=True)
+        name: str = ""
+
+    class Employee(Person, table=True):
+        __tablename__ = "jti_employees_update_unknown"
+        department: str = ""
+
+    _create_tables(engine, Employee)
+    Employee(name="Alice", department="Eng").insert(connection)
+
+    # --- Assert ---
+    with pytest.raises(CompileError, match="Unconsumed column names: departmnet"):
+        Employee.update({"name": "Alicia", "departmnet": "Sales"}, connection)
+    assert Employee.load_all(connection)[0].name == "Alice"
+
+
+def test_update_more_rows_than_one_in_list_holds(engine_and_connection: tuple[object, Connection]) -> None:
+    """Matched PKs go in batches, so an update over more than 999 rows reaches every row."""
+    engine, connection = engine_and_connection
+
+    class Person(SQLDataclass, table=True):
+        __tablename__ = "jti_persons_update_batches"
+        id: int | None = Field(default=None, primary_key=True)
+        name: str = ""
+
+    class Employee(Person, table=True):
+        __tablename__ = "jti_employees_update_batches"
+        department: str = ""
+
+    _create_tables(engine, Employee)
+    Employee.insert_many(connection, objects=[Employee(name=f"e{index}", department="Eng") for index in range(1001)])
+
+    rowcount = Employee.update(
+        {"name": "renamed", "department": "Sales"}, connection, where=Employee.c.department == "Eng"
+    )
+
+    rows = {(employee.name, employee.department) for employee in Employee.load_all(connection)}
+
+    # --- Assert ---
+    assert rowcount == 1001
+    assert rows == {("renamed", "Sales")}
 
 
 # ---------------------------------------------------------------------------

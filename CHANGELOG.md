@@ -53,6 +53,13 @@ All notable changes to SQLDataclass will be documented in this file.
   key) dropped the target's schema, so `create_all` raised
   `NoReferencedTableError`. Registries and generated foreign keys now use the
   schema-qualified table name.
+- **Joined-table inheritance `update()` updates the whole row** — the `where`
+  was re-evaluated for every table, after the tables before it were already
+  updated. `Employee.update({"name": "Alice Smith", "department": "Sales"},
+  where=Employee.c.name == "Alice")` renamed Alice but left her department
+  unchanged, and still returned 1. The matching ids are now found once and
+  every table is updated on those rows (in batches of 999). A misspelled key
+  now raises `CompileError` like on a plain table, instead of updating nothing.
 
 ## [0.4.3] - 2026-11-20
 
