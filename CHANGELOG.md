@@ -15,6 +15,15 @@ All notable changes to SQLDataclass will be documented in this file.
 - **One-to-many targets given as `ForwardRef` load their children** — a
   relationship whose target class is defined later, written `list[Hero]` on
   Python 3.14 or `List["Hero"]` on any version, silently loaded as `None`.
+- **Many-to-one targets named as forward references load** — a relationship
+  to a model defined later, written `"Team | None"` (or `Team | None` on
+  Python 3.14), silently loaded as `None`; a non-optional `"Team"` raised a
+  `ValidationError` on `load_all` and `load_one`. Such targets now resolve
+  on first load like `list["Hero"]`. A self-reference
+  (`manager: "Employee | None"`) loads instead of failing with "ambiguous
+  column name": a table already in the query is joined through an alias,
+  while the first join of a table stays unaliased, so filters on target
+  columns (`where=Team.c.name == ...`) keep working.
 
 ## [0.4.3] - 2026-11-20
 
