@@ -52,6 +52,7 @@ from typing import (
     Self,
     Sequence,
     TypeVar,
+    Union,
     dataclass_transform,
     get_args,
     get_origin,
@@ -166,10 +167,15 @@ _TYPE_MAP: dict[type, type[TypeEngine[Any]]] = {
 }
 
 
-def _unwrap_optional(tp: Any) -> tuple[Any, bool]:
-    """If *tp* is ``T | None``, return ``(T, True)``. Otherwise ``(tp, False)``."""
+def _is_union(tp: Any) -> bool:
+    """Check if *tp* is ``X | Y``, ``Union[X, Y]`` or ``Optional[X]`` (one origin from Python 3.14 on, two before)."""
     origin = get_origin(tp)
-    if origin is types.UnionType:
+    return origin is types.UnionType or origin is Union
+
+
+def _unwrap_optional(tp: Any) -> tuple[Any, bool]:
+    """If *tp* is ``T | None`` or ``Optional[T]``, return ``(T, True)``. Otherwise ``(tp, False)``."""
+    if _is_union(tp):
         args = get_args(tp)
         non_none = [a for a in args if a is not type(None)]
         if len(non_none) == 1 and len(args) == 2:  # noqa: PLR2004  # T | None always has exactly 2 union members
@@ -179,8 +185,7 @@ def _unwrap_optional(tp: Any) -> tuple[Any, bool]:
 
 def _unwrap_union_variants(tp: Any) -> list[Any]:
     """Return all non-None variants from a union type, or [tp] if not a union."""
-    origin = get_origin(tp)
-    if origin is types.UnionType:
+    if _is_union(tp):
         return [a for a in get_args(tp) if a is not type(None)]
     return [tp]
 
@@ -612,7 +617,7 @@ def _inject_implicit_fk_fields(  # noqa: PLR0912  # branches scale with relation
         # Skip collections (one-to-many / many-to-many) and unions (discriminated)
         if get_origin(inner) is list:
             continue
-        if get_origin(inner) is types.UnionType:
+        if _is_union(inner):
             continue
 
         # inner should be the target model class
