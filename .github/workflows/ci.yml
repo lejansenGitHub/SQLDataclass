@@ -30,11 +30,15 @@ jobs:
 
   unit-tests:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.14"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
       - run: pip install -e ".[dev]" vendor/blueprint_linters-*.whl
       - run: pytest tests/ -m "not integration and not performance" --cov=sqldataclass --cov-report=xml -x -v
       - uses: actions/upload-artifact@v4
@@ -45,7 +49,7 @@ jobs:
         # if it fails to upload we'd rather not fail the test job.
         continue-on-error: true
         with:
-          name: coverage-xml
+          name: coverage-xml-${{ matrix.python-version }}
           path: coverage.xml
 
   integration-tests:
@@ -90,7 +94,9 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install -e ".[dev]" vendor/blueprint_linters-*.whl
+      # One report per unit-tests Python version; diff-cover counts a line as covered
+      # if any report covers it (version-gated code runs on one version only).
       - uses: actions/download-artifact@v4
         with:
-          name: coverage-xml
-      - run: diff-cover coverage.xml --compare-branch=origin/main --fail-under=80
+          pattern: coverage-xml-*
+      - run: diff-cover coverage-xml-*/coverage.xml --compare-branch=origin/main --fail-under=80

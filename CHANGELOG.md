@@ -2,6 +2,20 @@
 
 All notable changes to SQLDataclass will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **Models build their tables on Python 3.14** — on CPython 3.14 a model module
+  without `from __future__ import annotations` produced a table without
+  columns: `select()` rendered `SELECT  FROM hero`, `create_all` failed on
+  SQLite and loading from Postgres failed with "Field required". Single-table
+  and joined-table inheritance children and response models lost their own
+  fields the same way. Python 3.14 is now tested in CI.
+- **One-to-many targets given as `ForwardRef` load their children** — a
+  relationship whose target class is defined later, written `list[Hero]` on
+  Python 3.14 or `List["Hero"]` on any version, silently loaded as `None`.
+
 ## [0.4.3] - 2026-11-20
 
 ### Changed
