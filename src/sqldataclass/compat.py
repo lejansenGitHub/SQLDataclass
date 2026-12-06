@@ -7,16 +7,19 @@ accordingly.
 The wrapped SAConnection shares the caller's psycopg transaction: writes
 made through the original cursor before ``from_psycopg(cur)`` is called
 remain visible afterwards, and the SAConnection returned by this function
-will not commit or rollback the underlying psycopg connection on its own.
-The caller owns the connection lifecycle.
+will not commit or rollback the underlying psycopg connection on its own,
+not even when it is closed. The caller owns the connection lifecycle.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, overload
 
 from sqlalchemy import create_engine
 from sqlalchemy.engine import Connection as SAConnection
+from sqlalchemy.engine import Dialect
 from sqlalchemy.pool import StaticPool
 
 if TYPE_CHECKING:
@@ -43,7 +46,8 @@ def from_psycopg(psycopg_conn_or_cursor: Any) -> SAConnection:
     the returned SAConnection see uncommitted writes made through the caller's
     cursor, and SQLDataclass will neither commit nor roll back the underlying connection
     on the caller's behalf. The caller owns the connection lifecycle; closing
-    the SA Connection does **not** close the underlying psycopg connection.
+    the SA Connection neither closes the underlying psycopg connection nor
+    ends its transaction.
 
     Usage::
 
@@ -76,19 +80,34 @@ def from_psycopg(psycopg_conn_or_cursor: Any) -> SAConnection:
         pool_reset_on_return=None,
     )
 
-    # SA hardcodes ``dialect.do_rollback(c.connection)`` in the finally block of
-    # ``dialect.initialize()`` (see ``sqlalchemy/engine/create.py``). That call
-    # would discard the caller's in-flight writes. Patch ``do_rollback`` to a
-    # no-op for the duration of the first ``engine.connect()`` (where
-    # initialize fires), then restore so subsequent ``SAConnection.rollback()``
-    # calls behave normally.
-    original_do_rollback = engine.dialect.do_rollback
-    engine.dialect.do_rollback = lambda _conn: None  # type: ignore[method-assign, assignment]  # intentional temporary patch of a bound method
+    with _rollback_skipped(engine.dialect):
+        return _CallerTransactionConnection(engine)
+
+
+class _CallerTransactionConnection(SAConnection):
+    """SA Connection on the caller's psycopg connection; ``close()`` leaves the caller's transaction open."""
+
+    def close(self) -> None:
+        """Release the connection without the rollback SA's ``close()`` does on the autobegun transaction."""
+        with _rollback_skipped(self.dialect):
+            super().close()
+
+
+@contextmanager
+def _rollback_skipped(dialect: Dialect) -> Iterator[None]:
+    """Make ``dialect.do_rollback`` a no-op inside the block, then restore it.
+
+    SA rolls back unconditionally after ``dialect.initialize()`` on the first
+    connect and in ``Connection.close()``. On a wrapped psycopg connection
+    both would end the caller's transaction. Explicit ``rollback()`` calls
+    outside the block still roll back.
+    """
+    original_do_rollback = dialect.do_rollback
+    dialect.do_rollback = lambda _dbapi_connection: None  # type: ignore[method-assign, assignment]  # intentional temporary patch of a bound method
     try:
-        sa_conn = engine.connect()
+        yield
     finally:
-        engine.dialect.do_rollback = original_do_rollback  # type: ignore[method-assign]  # restoring original bound method
-    return sa_conn
+        dialect.do_rollback = original_do_rollback  # type: ignore[method-assign]  # restoring original bound method
 
 
 def _detect_driver_and_extract_connection(

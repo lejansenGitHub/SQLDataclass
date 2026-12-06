@@ -946,7 +946,9 @@ heroes = Hero.load_all(sa_conn, where=Hero.c.age > 30)
 transaction: uncommitted writes made through the original cursor are visible via
 the SAConnection, and SQLDataclass will not commit or roll back the underlying connection
 on the caller's behalf. The caller owns the connection lifecycle; closing the
-SAConnection does **not** close the underlying psycopg connection.
+SAConnection does **not** close the underlying psycopg connection or end its
+transaction. An explicit `sa_conn.rollback()` or `sa_conn.commit()` acts on the
+shared transaction.
 
 > If the underlying psycopg connection has a custom `cursor_factory` that
 > returns non-tuple rows (e.g. a DictCursor variant), SA's dialect introspection
