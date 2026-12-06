@@ -773,8 +773,11 @@ class _ResolvedRelationship:
     # Many-to-one only: OUTER (default) or INNER. Polymorphic/discriminated
     # variants always use OUTER because variants are mutually exclusive.
     join_type: JoinType = JoinType.OUTER
-    # Relationship(foreign_key=...); for collections the child / link column referencing this model.
+    # Relationship(foreign_key=...). Collections: the child / link column referencing this model.
+    # Many-to-one: the local FK column and the target column it references; ``_bind_many_to_one``
+    # fills both (the local column is ``Relationship(foreign_key=...)`` until bound).
     foreign_key: str | None = None
+    referenced_column: str | None = None
 
 
 def _resolve_relationships(
@@ -837,6 +840,66 @@ def _resolve_relationships(
             foreign_key=rel_info.foreign_key,
         )
     return rels
+
+
+def _referenced_column(column: Column[Any], target_table: Table) -> str | None:
+    """Name of the *target_table* column that *column* has a foreign key to, else ``None``.
+
+    Compares names rather than resolving ``fk.column``, which fails while the FK's table is undefined.
+    """
+    for foreign_key in column.foreign_keys:
+        table_name, _, column_name = foreign_key.target_fullname.rpartition(".")
+        if table_name == target_table.fullname:
+            return column_name
+    return None
+
+
+def _bind_many_to_one(cls: Any, rel: _ResolvedRelationship) -> tuple[str, str]:
+    """Return the ``(local FK column, referenced target column)`` a many-to-one joins on, cached on *rel*.
+
+    The local column is ``Relationship(foreign_key=...)``, else ``{field_name}_id``, else the only column
+    with a foreign key to the target table. Raises ``TypeError`` instead of guessing.
+    """
+    if rel.foreign_key is not None and rel.referenced_column is not None:
+        return rel.foreign_key, rel.referenced_column
+    target_table: Table = rel.target_types[0].__table__
+    columns: dict[str, Column[Any]] = {}
+    for table in _class_tables(cls):
+        for column in table.columns:
+            columns.setdefault(column.name, column)
+    local_name = rel.foreign_key
+    if local_name is None and f"{rel.field_name}_id" in columns:
+        local_name = f"{rel.field_name}_id"
+    if local_name is None:
+        candidates = [name for name, column in columns.items() if _referenced_column(column, target_table)]
+        if len(candidates) > 1:
+            msg = (
+                f"Relationship {rel.field_name!r} on {cls.__name__}: columns {', '.join(map(repr, candidates))} "
+                f"all have a foreign key to table {target_table.name!r}; "
+                f"set Relationship(foreign_key=...) on {rel.field_name!r} to pick one."
+            )
+            raise TypeError(msg)
+        local_name = candidates[0] if candidates else f"{rel.field_name}_id"
+    referenced_name = _referenced_column(columns[local_name], target_table) if local_name in columns else None
+    if referenced_name is None:
+        msg = (
+            f"Relationship {rel.field_name!r} on {cls.__name__}: column {local_name!r} is missing or has no "
+            f"foreign key to table {target_table.name!r}. "
+            f"Declare it with Field(foreign_key='{target_table.name}.<column>')."
+        )
+        raise TypeError(msg)
+    rel.foreign_key, rel.referenced_column = local_name, referenced_name
+    return local_name, referenced_name
+
+
+def _bind_defined_many_to_one(cls: Any) -> None:
+    """Bind each many-to-one whose target class exists, so a missing FK fails at class creation.
+
+    Forward-referenced targets are bound on first use.
+    """
+    for rel in cls.__relationships__.values():
+        if rel.kind == "many_to_one" and hasattr(rel.target_types[0], "__table__"):
+            _bind_many_to_one(cls, rel)
 
 
 def _find_fk_join_condition(source_table: Table, target_table: Table) -> Any | None:
@@ -939,7 +1002,11 @@ def _build_joined_query(cls: Any, where: Any = None, order_by: Any = None) -> An
             prefix = f"__{field_name}__{target_table.name}__"
             labeled.extend(c.label(f"{prefix}{c.name}") for c in target_table.columns)
 
-            join_cond = _find_fk_join_condition(base_table, target_table)
+            if rel.kind == "many_to_one":
+                local_name, referenced_name = _bind_many_to_one(cls, rel)
+                join_cond = base_table.c[local_name] == target_table.c[referenced_name]
+            else:
+                join_cond = _find_fk_join_condition(base_table, target_table)
             if join_cond is not None:
                 if rel.join_type is JoinType.INNER:
                     base_from = base_from.join(target_table, join_cond)
@@ -1230,7 +1297,7 @@ def _populate_collections(
                 _populate_collections(child_cls, children, conn, _depth=_depth + 1)
 
 
-def _reload_scalar_relationships(objects: list[Any], cls: Any, conn: Connection) -> None:  # noqa: PLR0912  # many relationship variants require many branches
+def _reload_scalar_relationships(objects: list[Any], cls: Any, conn: Connection) -> None:
     """For objects whose scalar (many-to-one) rels are None, load them via query."""
     rels: dict[str, _ResolvedRelationship] = getattr(cls, "__relationships__", {})
     if not hasattr(cls, "__table__"):
@@ -1244,20 +1311,7 @@ def _reload_scalar_relationships(objects: list[Any], cls: Any, conn: Connection)
         if not hasattr(target_type, "__table__"):
             continue
 
-        # Find the FK column on cls (any of its tables) that references target, and the target column it references
-        found = next(
-            (
-                (column.name, fk.column)
-                for table in _class_tables(cls)
-                for column in table.columns
-                for fk in column.foreign_keys
-                if fk.column.table is target_type.__table__
-            ),
-            None,
-        )
-        if found is None:
-            continue
-        fk_field, referenced_column = found
+        fk_field, referenced_name = _bind_many_to_one(cls, rel)
 
         # Collect FK values for objects where this relationship is None
         fk_values: set[Any] = set()
@@ -1272,20 +1326,21 @@ def _reload_scalar_relationships(objects: list[Any], cls: Any, conn: Connection)
 
         # Load target objects in batch
         target_table: Table = target_type.__table__
-        targets_by_value: dict[Any, Any] = {}
+        referenced_column = target_table.c[referenced_name]
+        targets_by_referenced_value: dict[Any, Any] = {}
         for condition in _in_batches(referenced_column, list(fk_values)):
             result = conn.execute(sa_select(target_table).where(condition))
             keys = tuple(result.keys())
             build = _row_builder(target_type, keys)
-            referenced_position = keys.index(referenced_column.name)
-            targets_by_value.update((row[referenced_position], build(row)) for row in result)
+            referenced_position = keys.index(referenced_name)
+            targets_by_referenced_value.update((row[referenced_position], build(row)) for row in result)
 
         # Assign to objects
         for obj in objects:
             if getattr(obj, rel.field_name, None) is None:
                 fk_val = getattr(obj, fk_field, None)
-                if fk_val in targets_by_value:
-                    object.__setattr__(obj, rel.field_name, targets_by_value[fk_val])
+                if fk_val in targets_by_referenced_value:
+                    object.__setattr__(obj, rel.field_name, targets_by_referenced_value[fk_val])
 
 
 def _populate_scalar_chains(objects: list[Any], conn: Connection, *, _depth: int = 0) -> None:
@@ -2018,6 +2073,7 @@ def _build_jti_child(  # noqa: PLR0912, PLR0913, PLR0915  # joined-table inherit
                 pass
     dc_cls.__fk_map__ = {**parent.__fk_map__, **fk_map}
     dc_cls.__table_col_names__ = parent.__table_col_names__ | {c.name for c in child_table.columns}
+    _bind_defined_many_to_one(dc_cls)
 
     _attach_convenience_methods(dc_cls)
     _MODEL_REGISTRY[child_table.fullname] = dc_cls
@@ -2118,6 +2174,7 @@ def _build_sqldataclass(  # noqa: PLR0913, PLR0915  # metaclass builder is inher
         dc_cls.__fk_map__ = _fk_map(sa_table.columns)
         dc_cls.__table_col_names__ = frozenset(c.name for c in sa_table.columns)
         dc_cls.__server_managed_columns__ = frozenset(server_managed_fields)
+        _bind_defined_many_to_one(dc_cls)
         _attach_convenience_methods(dc_cls)
         # Register for forward reference resolution
         _MODEL_REGISTRY[sa_table.fullname] = dc_cls
@@ -2241,11 +2298,10 @@ def _insert_relationships(instance: Any, conn: Connection) -> None:
     other FK columns in the polymorphic_fks mapping are nulled out.
     """
     rels: dict[str, _ResolvedRelationship] = getattr(type(instance), "__relationships__", {})
-    fk_map: dict[str, Column[Any]] = getattr(type(instance), "__fk_map__", {})
 
     for rel in rels.values():
         if rel.kind == "many_to_one":
-            _insert_many_to_one_relationship(instance, rel, fk_map, conn)
+            _insert_many_to_one_relationship(instance, rel, conn)
         elif rel.kind == "polymorphic_fk":
             _insert_polymorphic_fk_relationship(instance, rel, conn)
 
@@ -2253,7 +2309,6 @@ def _insert_relationships(instance: Any, conn: Connection) -> None:
 def _insert_many_to_one_relationship(
     instance: Any,
     rel: _ResolvedRelationship,
-    fk_map: dict[str, Column[Any]],
     conn: Connection,
 ) -> None:
     related = getattr(instance, rel.field_name, None)
@@ -2268,13 +2323,13 @@ def _insert_many_to_one_relationship(
         return
     pk_name = pk_cols[0]
 
-    pk_value = getattr(related, pk_name, None)
-    if pk_value is None:
+    if getattr(related, pk_name, None) is None:
         related.insert(conn)
-        pk_value = getattr(related, pk_name)
-    fk_col = fk_map.get(target_table.fullname)
-    if fk_col is not None:
-        object.__setattr__(instance, fk_col.name, pk_value)
+    _ensure_resolved(rel)
+    if not hasattr(rel.target_types[0], "__table__"):
+        return
+    local_name, referenced_name = _bind_many_to_one(type(instance), rel)
+    object.__setattr__(instance, local_name, getattr(related, referenced_name))
 
 
 def _insert_polymorphic_fk_relationship(

@@ -73,6 +73,16 @@ All notable changes to SQLDataclass will be documented in this file.
   many-to-one of their own, and left the parent's list and dict columns out
   of `to_dict()`. Class attributes a child does not set now come from its
   parent.
+- **A many-to-one loads and cascades through its own FK column** — with two
+  FK columns to the same table, `Relationship(foreign_key="account_id")` was
+  only honoured for the column injection: loading joined and reloaded through
+  the first FK column to that table and the cascading insert filled the last
+  one, so `profile.owner` came back as the creator and `account_id` stayed
+  empty. The relationship now uses `foreign_key=`, else `{name}_id`, else the
+  only FK column to the target table. A relationship with no such column
+  (e.g. `team_id` without `foreign_key=`, or an FK to a JTI parent's table)
+  used to load as a cross join; it now raises `TypeError` at class creation,
+  as do several FK columns to the target without `foreign_key=`.
 
 ## [0.4.3] - 2026-11-20
 

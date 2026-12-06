@@ -597,6 +597,11 @@ that declares `Field(foreign_key="target.col")`). This contrasts with
 `Field(foreign_key="<table>.<col>")`, which names the *target* of the FK
 constraint.
 
+Loading, nested reloads and the cascading insert all go through that column.
+Without `foreign_key=`, a many-to-one uses `{name}_id`, else the only column
+with an FK to the target table. Several such columns, or none, raise
+`TypeError` at class creation (for a forward-referenced target: on first use).
+
 On a collection, `foreign_key` names the column on the child (one-to-many) or
 link model (many-to-many) that references this model. It is required when that
 model has several FKs to this model; loading raises instead of guessing:

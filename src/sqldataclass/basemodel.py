@@ -37,6 +37,7 @@ from sqldataclass.model import (
     _MODEL_REGISTRY,
     SQLDataclassMeta,
     _attach_convenience_methods,
+    _bind_defined_many_to_one,
     _build_table,
     _default_tablename,
     _get_sa_info,
@@ -185,6 +186,7 @@ class SQLModel(pydantic.BaseModel):
                 except Exception:
                     pass
         cls.__fk_map__ = fk_map  # type: ignore[attr-defined]  # FK lookup map stored dynamically on table classes
+        _bind_defined_many_to_one(cls)
 
         _attach_convenience_methods(cls)
         _MODEL_REGISTRY[sa_table.fullname] = cls
