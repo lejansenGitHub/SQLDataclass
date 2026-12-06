@@ -1,11 +1,11 @@
 """Edge-case unit tests for the SQLDataclass model module."""
 
 from datetime import time
-from typing import Literal
+from typing import Literal, Optional, Union
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import LargeBinary, String, Time
+from sqlalchemy import Integer, LargeBinary, String, Text, Time
 
 from sqldataclass import Field, Relationship, SQLDataclass
 from sqldataclass.model import _default_tablename, _get_pk_columns, _python_type_to_sa
@@ -31,6 +31,33 @@ class TestTypeMappingEdgeCases:
     def test_unmappable_union_raises_type_error(self) -> None:
         with pytest.raises(TypeError, match="Cannot map Python type"):
             _python_type_to_sa(int | str)
+
+
+def test_optional_column_maps_to_nullable_integer() -> None:
+    class OptionalIntegerModel(SQLDataclass, table=True):
+        __tablename__ = "optional_integer_model"
+        id: int = Field(primary_key=True)
+        count: Optional[int] = None  # noqa: UP045  # Optional[X] is the spelling under test
+
+    column = OptionalIntegerModel.__table__.c.count
+
+    # --- Assert ---
+    assert isinstance(column.type, Integer)
+    assert column.nullable is True
+
+
+def test_typing_optional_column_with_sa_type_is_nullable() -> None:
+    class OptionalTextModel(SQLDataclass, table=True):
+        __tablename__ = "optional_text_model"
+        id: int = Field(primary_key=True)
+        body: Optional[str] = Field(default=None, sa_type=Text)  # noqa: UP045  # Optional[X] is the spelling under test
+        title: Union[str, None] = Field(default=None, sa_type=Text)  # noqa: UP007  # Union[X, None] is the spelling under test
+
+    columns = OptionalTextModel.__table__.c
+
+    # --- Assert ---
+    assert columns.body.nullable is True
+    assert columns.title.nullable is True
 
 
 # ---------------------------------------------------------------------------

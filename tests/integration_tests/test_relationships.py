@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Generator
-from typing import Literal
+from typing import Literal, Optional, Union
 
 import pytest
 from sqlalchemy import create_engine, insert
@@ -301,3 +301,85 @@ class TestEdgeCases:
         col_names = {c.name for c in DiscParticipant.__table__.columns}
         assert "data" not in col_names
         assert "behavior" in col_names
+
+
+# ---------------------------------------------------------------------------
+# typing.Optional / typing.Union spellings
+# ---------------------------------------------------------------------------
+
+
+class TypingTeam(SQLDataclass, table=True):
+    __tablename__ = "typing_teams"
+    id: int | None = Field(default=None, primary_key=True)
+    name: str = ""
+
+
+class TypingHero(SQLDataclass, table=True):
+    __tablename__ = "typing_heroes"
+    id: int | None = Field(default=None, primary_key=True)
+    name: str = ""
+    team: Optional[TypingTeam] = Relationship()  # noqa: UP045  # Optional[X] is the spelling under test
+
+
+class TypingNormalData(SQLDataclass, table=True):
+    __tablename__ = "typing_normal_data"
+    id: int | None = Field(default=None, primary_key=True)
+    participant_id: int = Field(foreign_key="typing_participants.id")
+    behavior: Literal["normal"] = "normal"
+    p_max: float = 0.0
+
+
+class TypingBatteryData(SQLDataclass, table=True):
+    __tablename__ = "typing_battery_data"
+    id: int | None = Field(default=None, primary_key=True)
+    participant_id: int = Field(foreign_key="typing_participants.id")
+    behavior: Literal["battery"] = "battery"
+    capacity: float = 0.0
+
+
+class TypingParticipant(SQLDataclass, table=True):
+    __tablename__ = "typing_participants"
+    id: int | None = Field(default=None, primary_key=True)
+    behavior: str = ""
+    data: Union[TypingNormalData, TypingBatteryData] = Relationship(discriminator="behavior")  # noqa: UP007  # Union[X, Y] is the spelling under test
+
+
+def test_optional_relationship_gets_implicit_foreign_key_column() -> None:
+    column_names = {column.name for column in TypingHero.__table__.columns}
+
+    # --- Assert ---
+    assert "team_id" in column_names
+
+
+def test_optional_relationship_inserts_and_loads_team(conn: Connection) -> None:
+    # --- Input ---
+    TypingHero(name="Thor", team=TypingTeam(name="Avengers")).insert(conn)
+
+    # --- Act ---
+    hero = TypingHero.load_one(conn)
+
+    # --- Assert ---
+    assert hero is not None
+    assert isinstance(hero.team, TypingTeam)
+    assert hero.team.name == "Avengers"
+
+
+def test_typing_union_discriminated_relationship_loads_active_variant(conn: Connection) -> None:
+    # --- Input ---
+    conn.execute(insert(TypingParticipant.__table__).values(id=1, behavior="battery"))
+    TypingBatteryData(id=1, participant_id=1, capacity=50.0).insert(conn)
+
+    # --- Act ---
+    participant = TypingParticipant.load_one(conn, where=TypingParticipant.c.id == 1)
+
+    # --- Assert ---
+    assert participant is not None
+    assert isinstance(participant.data, TypingBatteryData)
+    assert participant.data.capacity == 50.0
+
+
+def test_typing_union_discriminated_relationship_gets_no_implicit_foreign_key_column() -> None:
+    column_names = {column.name for column in TypingParticipant.__table__.columns}
+
+    # --- Assert ---
+    assert "data_id" not in column_names

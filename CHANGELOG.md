@@ -2,6 +2,20 @@
 
 All notable changes to SQLDataclass will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **`Optional[X]` and `Union[X, Y]` read like `X | None` and `X | Y`** — on
+  Python 3.11 to 3.13 `typing.Optional`/`typing.Union` were not recognised.
+  An `Optional[int]` column raised `TypeError`; `Optional[str]` with
+  `sa_type=` became silently `NOT NULL`; a discriminated
+  `Union[A, B]` relationship raised `TypeError` on load. **Schema change:**
+  a model with `team: Optional[Team] = Relationship()` and no explicit FK
+  now gets the implicit `team_id` column, as `Team | None` always did.
+  Before, the link was silently lost: the column was missing and the
+  relationship was neither inserted nor loaded.
+
 ## [0.4.3] - 2026-11-20
 
 ### Changed
