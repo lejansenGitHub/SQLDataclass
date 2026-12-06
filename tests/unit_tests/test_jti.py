@@ -9,6 +9,7 @@ from sqlalchemy import MetaData, create_engine
 from sqlalchemy.engine import Connection
 
 from sqldataclass import Field, SQLDataclass
+from tests.util.sqlite import LOWEST_SQLITE_PARAMETER_LIMIT, lower_sqlite_parameter_limit
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -428,6 +429,32 @@ def test_delete_removes_from_both_tables(engine_and_connection: tuple[object, Co
     assert len(remaining) == 1
     assert remaining[0].name == "Bob"
     assert len(parent_rows) == 1
+
+
+def test_delete_over_parameter_limit_removes_every_row(engine_and_connection: tuple[object, Connection]) -> None:
+    """Deleting more rows than one statement may bind clears both tables."""
+    engine, connection = engine_and_connection
+
+    class Person(SQLDataclass, table=True):
+        __tablename__ = "jti_persons_delete_many"
+        id: int | None = Field(default=None, primary_key=True)
+
+    class Employee(Person, table=True):
+        __tablename__ = "jti_employees_delete_many"
+        department: str = ""
+
+    _create_tables(engine, Employee)
+    lower_sqlite_parameter_limit(connection)
+    person_ids = range(1, LOWEST_SQLITE_PARAMETER_LIMIT + 2)
+    connection.execute(Person.__table__.insert(), [{"id": person_id} for person_id in person_ids])
+    connection.execute(Employee.__table__.insert(), [{"id": person_id, "department": ""} for person_id in person_ids])
+
+    deleted = Employee.delete(connection)
+
+    # --- Assert ---
+    assert deleted == len(person_ids)
+    assert connection.execute(Employee.__table__.select()).fetchall() == []
+    assert connection.execute(Person.__table__.select()).fetchall() == []
 
 
 # ---------------------------------------------------------------------------
