@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import dataclasses
+from functools import cache
+from itertools import groupby
 from typing import Any, Sequence
 
 import pydantic
-from sqlalchemy import insert
+from sqlalchemy import Table, insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection
 
@@ -19,9 +21,14 @@ def insert_row(conn: Connection, table_class: type, values: dict[str, Any]) -> N
 
 
 def insert_many(conn: Connection, table_class: type, rows: Sequence[dict[str, Any]]) -> None:
-    """Insert multiple rows using Core INSERT."""
-    if rows:
-        conn.execute(insert(table(table_class)), list(rows))
+    """Insert multiple rows using Core INSERT, one executemany per run of rows with the same columns.
+
+    An executemany takes its columns from the first row; a row with other columns (e.g. a None server
+    default left out) must go into its own statement.
+    """
+    statement = insert(table(table_class))
+    for _, run in groupby(rows, key=dict.keys):
+        conn.execute(statement, list(run))
 
 
 def upsert_row(
@@ -120,7 +127,12 @@ def _server_defaulted_columns(table_class: type) -> frozenset[str]:
     """Return column names that have server defaults or are autoincrement PKs."""
     if not hasattr(table_class, "__table__"):
         return frozenset()
-    target_table = table(table_class)
+    return _server_defaulted_table_columns(table(table_class))
+
+
+@cache
+def _server_defaulted_table_columns(target_table: Table) -> frozenset[str]:
+    """Cached per table: flattening asks once per row."""
     return frozenset(
         col.name
         for col in target_table.columns

@@ -44,6 +44,7 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from enum import StrEnum
 from functools import lru_cache
+from itertools import groupby
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -2250,48 +2251,11 @@ def _server_default_columns(sa_table: Table) -> frozenset[str]:
     )
 
 
-def _jti_insert(instance: Any, conn: Connection) -> None:
-    """Insert a JTI child through its full ancestor chain (root first, leaf last)."""
-    cls = type(instance)
-    child_table: Table = cls.__table__
-    ancestor_tables: tuple[Table, ...] = cls.__jti_ancestor_tables__
-    all_tables = (*ancestor_tables, child_table)
-    pk_name: str = list(ancestor_tables[0].primary_key.columns)[0].name
-
-    # Get all field values
-    raw = {field_name: getattr(instance, field_name) for field_name in instance.__pydantic_fields__}
-    excluded = set(cls.__relationships__) | set(cls.__non_column_fields__)
-
-    # INSERT each table in order: root → ... → leaf
-    for table in all_tables:
-        table_col_names = {c.name for c in table.columns}
-        server_defaults = _server_default_columns(table)
-        table_data = {
-            k: v
-            for k, v in raw.items()
-            if k in table_col_names and k not in excluded and not (v is None and k in server_defaults)
-        }
-
-        # Strip None PK on root (let DB generate), set PK on descendants
-        if table is ancestor_tables[0]:
-            if table_data.get(pk_name) is None:
-                table_data.pop(pk_name, None)
-        else:
-            table_data[pk_name] = getattr(instance, pk_name)
-
-        result = conn.execute(table.insert().values(table_data).returning(table))
-        row = result.mappings().fetchone()
-        if row:
-            for key, value in row.items():
-                if hasattr(instance, key):
-                    object.__setattr__(instance, key, value)
-
-
 def _jti_insert_many(klass: Any, objects: Sequence[Any], conn: Connection) -> None:
-    """Bulk-insert JTI children: one bulk INSERT per table in the ancestor chain.
+    """Insert JTI children through the ancestor chain, root first; ``insert()`` passes one object.
 
-    Uses ``INSERT ... RETURNING`` on each table to propagate generated PKs
-    to the next level.
+    Per table, None is left out for server-default columns (the database fills them), and each run of rows
+    with the same columns goes into one ``INSERT ... RETURNING`` that propagates PKs to the next level.
     """
     child_table: Table = klass.__table__
     ancestor_tables: tuple[Table, ...] = klass.__jti_ancestor_tables__
@@ -2305,23 +2269,31 @@ def _jti_insert_many(klass: Any, objects: Sequence[Any], conn: Connection) -> No
 
     # Bulk INSERT each table in order: root → ... → leaf
     for idx, table in enumerate(all_tables):
-        table_col_names = {c.name for c in table.columns}
+        value_columns = frozenset(c.name for c in table.columns) - excluded
+        server_defaults = _server_default_columns(table)
 
         rows: list[dict[str, Any]] = []
         for obj, raw in zip(objects, raw_list, strict=True):
-            row_data = {k: v for k, v in raw.items() if k in table_col_names and k not in excluded}
+            row_data = {
+                k: v for k, v in raw.items() if k in value_columns and (v is not None or k not in server_defaults)
+            }
             if idx == 0:
                 row_data.pop(pk_name, None) if row_data.get(pk_name) is None else None
             else:
                 row_data[pk_name] = getattr(obj, pk_name)
             rows.append(row_data)
 
-        # All levels use RETURNING to propagate PKs and server defaults
-        result = conn.execute(table.insert().returning(table), rows)
-        for obj, returned_row in zip(objects, result.mappings(), strict=True):
-            for key, value in returned_row.items():
-                if hasattr(obj, key):
-                    object.__setattr__(obj, key, value)
+        statement = table.insert().returning(table)
+        run_start = 0
+        for _, run in groupby(rows, key=dict.keys):
+            run_rows = list(run)
+            result = conn.execute(statement, run_rows)
+            run_objects = objects[run_start : run_start + len(run_rows)]
+            for obj, returned_row in zip(run_objects, result.mappings(), strict=True):
+                for key, value in returned_row.items():
+                    if hasattr(obj, key):
+                        object.__setattr__(obj, key, value)
+            run_start += len(run_rows)
 
 
 def _jti_update(klass: Any, values: dict[str, Any], conn: Connection, where: Any) -> int:
@@ -2554,7 +2526,7 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
         _insert_relationships(self, conn)
 
         if getattr(type(self), "__sqldataclass_is_jti_child__", False):
-            _jti_insert(self, conn)
+            _jti_insert_many(type(self), [self], conn)
             return
 
         flat = _insert_values(self)
