@@ -114,6 +114,38 @@ class TestSQLDataclassClone:
         assert hero.tags == ["a", "b"]  # original unchanged
 
 
+def test_clone_keeps_an_init_false_value() -> None:
+    """``hits`` is no ``__init__`` argument; clone goes through the load path and keeps its value."""
+
+    # --- Arrange ---
+    class Counter(SQLDataclass):
+        name: str
+        hits: int = Field(default=0, init=False)
+
+    counter = Counter(name="page")
+    counter.hits = 5
+
+    # --- Act ---
+    cloned = counter.clone()
+
+    # --- Assert ---
+    assert (cloned.name, cloned.hits) == ("page", 5)
+
+
+def test_clone_keeps_an_aliased_value() -> None:
+    """The dump is keyed by the alias, which the load path accepts next to the field name."""
+
+    # --- Arrange ---
+    class Profile(SQLDataclass):
+        display_name: str = Field(alias="displayName")
+
+    # --- Act ---
+    cloned = Profile(displayName="ann").clone()
+
+    # --- Assert ---
+    assert cloned.display_name == "ann"
+
+
 class TestSQLDataclassFieldNames:
     """model_field_names() and data_fields()."""
 

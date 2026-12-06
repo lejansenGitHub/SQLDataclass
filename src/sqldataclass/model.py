@@ -2780,9 +2780,9 @@ class SQLDataclass(metaclass=SQLDataclassMeta):
         return result
 
     def clone(self, *, deep: bool = False) -> Self:
-        """Create a copy of this instance via dump + reload."""
+        """Create a copy of this instance via dump + reload (the load path, so ``init=False`` values are kept)."""
         data = TypeAdapter(type(self)).dump_python(self, by_alias=True)
-        new = type(self)(**data)
+        new: Self = _fast_construct(type(self), data)
         return deepcopy(new) if deep else new
 
     @staticmethod

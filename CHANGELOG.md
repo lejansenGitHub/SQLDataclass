@@ -13,6 +13,14 @@ All notable changes to SQLDataclass will be documented in this file.
   correct). Self-referencing classes never loaded positionally on any
   version. SQLite, 100k × 20, pydantic-core 2.50.5: building the objects
   3,837 → 1,293 ns/row; `load_all` 6,281 → 3,742 ns/row.
+- **Fields with `Field(alias=...)` load** — insert stores them under the
+  field (column) name, but loading accepted only the alias, so
+  `load_all`/`load_one` and relationship loads raised `ValidationError`, and
+  an aliased field on a single-table child silently loaded as its default.
+  Loading now accepts the field name as well as the alias; aliased classes
+  also take the positional path. The same load validator keeps the stored
+  value of an `init=False` column with a default, which used to break every
+  load and `clone()`.
 
 ## [0.4.3] - 2026-11-20
 
