@@ -5,18 +5,22 @@ Covers:
 - psycopg2 dispatch (B6).
 - ImportError when neither driver is available.
 - TypeError for unrelated objects.
-- B7: from_psycopg patches engine.dialect.do_rollback during first_connect
-  and configures pool_reset_on_return=None.
+- B7: from_psycopg picks the driver URL and restores do_rollback.
+- The caller's transaction survives wrapping, closing and garbage collection
+  of the wrapper; an explicit rollback() still rolls back.
 """
 
 from __future__ import annotations
 
+import gc
+import sqlite3
 import sys
+from collections.abc import Iterator
 from types import ModuleType
-from typing import Any
 
 import pytest
 from pytest_mock import MockerFixture
+from sqlalchemy import create_engine
 
 from sqldataclass.compat import (
     _detect_driver_and_extract_connection,
@@ -264,57 +268,8 @@ def test_extract_connection_backcompat_returns_connection_only() -> None:
 
 
 # ---------------------------------------------------------------------------
-# B7 — from_psycopg patches do_rollback and disables pool reset
+# B7 — from_psycopg picks the driver URL and restores do_rollback
 # ---------------------------------------------------------------------------
-
-
-class _FakeSAConnection:
-    pass
-
-
-class _FakeDialect:
-    def __init__(self) -> None:
-        self.do_rollback_calls: list[Any] = []
-
-    def do_rollback(self, conn: Any) -> None:
-        self.do_rollback_calls.append(conn)
-
-
-class _FakeEngine:
-    """Records create_engine kwargs and exposes a controllable .connect()."""
-
-    last_kwargs: dict[str, Any] | None = None
-
-    def __init__(self, *_args: Any, **kwargs: Any) -> None:
-        type(self).last_kwargs = kwargs
-        self.dialect = _FakeDialect()
-        # Capture the original __func__ at construction so the test can later
-        # assert restoration by underlying function identity (bound methods
-        # are recreated on each attribute access, so `is` would always fail).
-        self.captured_original_func = self.dialect.do_rollback.__func__
-
-    def connect(self) -> _FakeSAConnection:
-        # While connect runs, do_rollback should already be patched.
-        # Calling it must be a no-op (the lambda the SUT installed).
-        self.do_rollback_during_connect_returns = self.dialect.do_rollback(None)
-        return _FakeSAConnection()
-
-
-def test_from_psycopg_sets_pool_reset_on_return_none(mocker: MockerFixture) -> None:
-    """from_psycopg builds the engine with pool_reset_on_return=None (B7)."""
-    saved = {"psycopg": sys.modules.get("psycopg")}
-    _install_fake_psycopg3()
-    try:
-        conn = _FakePsycopg3Connection()
-        mocker.patch("sqldataclass.compat.create_engine", _FakeEngine)
-        from_psycopg(conn)
-
-        # --- Assert ---
-        assert _FakeEngine.last_kwargs is not None
-        assert _FakeEngine.last_kwargs["pool_reset_on_return"] is None
-    finally:
-        _FakeEngine.last_kwargs = None
-        _uninstall_fakes(("psycopg",), saved)
 
 
 def test_from_psycopg_uses_psycopg3_url_for_psycopg3_object(
@@ -324,8 +279,7 @@ def test_from_psycopg_uses_psycopg3_url_for_psycopg3_object(
     saved = {"psycopg": sys.modules.get("psycopg")}
     _install_fake_psycopg3()
     try:
-        mocked = mocker.patch("sqldataclass.compat.create_engine")
-        mocked.return_value = _FakeEngine()
+        mocked = mocker.patch("sqldataclass.compat.create_engine", return_value=create_engine("sqlite://"))
         from_psycopg(_FakePsycopg3Connection())
 
         # --- Assert ---
@@ -345,8 +299,7 @@ def test_from_psycopg_uses_psycopg2_url_for_psycopg2_object(
     }
     _install_fake_psycopg2()
     try:
-        mocked = mocker.patch("sqldataclass.compat.create_engine")
-        mocked.return_value = _FakeEngine()
+        mocked = mocker.patch("sqldataclass.compat.create_engine", return_value=create_engine("sqlite://"))
         from_psycopg(_FakePsycopg2Connection())
 
         # --- Assert ---
@@ -356,60 +309,95 @@ def test_from_psycopg_uses_psycopg2_url_for_psycopg2_object(
         _uninstall_fakes(("psycopg2", "psycopg2.extensions"), saved)
 
 
-def test_from_psycopg_restores_do_rollback_after_connect(
-    mocker: MockerFixture,
-) -> None:
-    """After from_psycopg returns, engine.dialect.do_rollback is restored to the original."""
-    saved = {"psycopg": sys.modules.get("psycopg")}
-    _install_fake_psycopg3()
-    try:
-        engine_holder: dict[str, _FakeEngine] = {}
-
-        def _make_engine(*_args: Any, **_kwargs: Any) -> _FakeEngine:
-            engine = _FakeEngine()
-            engine_holder["engine"] = engine
-            return engine
-
-        mocker.patch("sqldataclass.compat.create_engine", _make_engine)
-        from_psycopg(_FakePsycopg3Connection())
-
-        engine = engine_holder["engine"]
-
-        # --- Assert ---
-        # Original method object restored (identity check).
-        assert engine.dialect.do_rollback.__func__ is engine.captured_original_func
-        # During connect, the patched no-op was called and returned None.
-        assert engine.do_rollback_during_connect_returns is None
-    finally:
-        _uninstall_fakes(("psycopg",), saved)
-
-
 def test_from_psycopg_restores_do_rollback_even_if_connect_raises(
     mocker: MockerFixture,
 ) -> None:
-    """If engine.connect() raises, do_rollback is still restored."""
+    """If connecting raises, the engine's dialect gets its own do_rollback back."""
     saved = {"psycopg": sys.modules.get("psycopg")}
     _install_fake_psycopg3()
     try:
 
-        class _ExplodingEngine(_FakeEngine):
-            def connect(self) -> _FakeSAConnection:
-                raise RuntimeError("simulated failure")
+        def _failing_creator() -> sqlite3.Connection:
+            raise RuntimeError("simulated failure")
 
-        engine_holder: dict[str, _ExplodingEngine] = {}
-
-        def _make_engine(*_args: Any, **_kwargs: Any) -> _ExplodingEngine:
-            engine = _ExplodingEngine()
-            engine_holder["engine"] = engine
-            return engine
-
-        mocker.patch("sqldataclass.compat.create_engine", _make_engine)
+        engine = create_engine("sqlite://", creator=_failing_creator)
+        mocker.patch("sqldataclass.compat.create_engine", return_value=engine)
         with pytest.raises(RuntimeError, match="simulated failure"):
             from_psycopg(_FakePsycopg3Connection())
 
-        engine = engine_holder["engine"]
-
         # --- Assert ---
-        assert engine.dialect.do_rollback.__func__ is engine.captured_original_func
+        assert engine.dialect.do_rollback.__func__ is type(engine.dialect).do_rollback
     finally:
         _uninstall_fakes(("psycopg",), saved)
+
+
+# ---------------------------------------------------------------------------
+# The caller's transaction survives the wrapper. A sqlite3 connection stands
+# in for the psycopg connection, so the real SA engine and pool run in CI
+# without PostgreSQL.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def caller_connection(mocker: MockerFixture) -> Iterator[sqlite3.Connection]:
+    """A sqlite3 connection accepted by from_psycopg, inside a transaction with one uncommitted row."""
+    fake_psycopg = ModuleType("psycopg")
+    fake_psycopg.Cursor = sqlite3.Cursor  # type: ignore[attr-defined]  # dynamic test module setup
+    fake_psycopg.Connection = sqlite3.Connection  # type: ignore[attr-defined]  # dynamic test module setup
+    mocker.patch.dict(sys.modules, {"psycopg": fake_psycopg})
+    mocker.patch("sqldataclass.compat._PSYCOPG3_URL", "sqlite://")
+    connection = sqlite3.connect(":memory:")
+    connection.execute("CREATE TABLE probe (name TEXT)")
+    connection.commit()
+    connection.execute("INSERT INTO probe VALUES ('written by caller')")
+    yield connection
+    connection.close()
+
+
+def _committed_names(connection: sqlite3.Connection) -> list[str]:
+    """Commit the caller's transaction and return the names in the probe table."""
+    connection.commit()
+    return [name for (name,) in connection.execute("SELECT name FROM probe ORDER BY rowid")]
+
+
+def test_closing_from_psycopg_connection_keeps_caller_transaction(caller_connection: sqlite3.Connection) -> None:
+    """Closing the wrapper leaves the caller's transaction open, with the writes from both sides."""
+    with from_psycopg(caller_connection) as sa_connection:
+        sa_connection.exec_driver_sql("INSERT INTO probe VALUES ('written through wrapper')")
+
+    # --- Assert ---
+    assert caller_connection.in_transaction
+    assert _committed_names(caller_connection) == ["written by caller", "written through wrapper"]
+
+
+def test_garbage_collected_from_psycopg_connection_keeps_caller_transaction(
+    caller_connection: sqlite3.Connection,
+) -> None:
+    """Dropping the wrapper without closing it leaves the caller's transaction open."""
+    sa_connection = from_psycopg(caller_connection)
+    sa_connection.exec_driver_sql("SELECT count(*) FROM probe").scalar()
+    del sa_connection
+    gc.collect()
+
+    # --- Assert ---
+    assert caller_connection.in_transaction
+    assert _committed_names(caller_connection) == ["written by caller"]
+
+
+def test_from_psycopg_sees_caller_uncommitted_write(caller_connection: sqlite3.Connection) -> None:
+    """Wrapping does not roll back: the wrapper reads the caller's uncommitted row."""
+    sa_connection = from_psycopg(caller_connection)
+
+    # --- Assert ---
+    assert sa_connection.exec_driver_sql("SELECT count(*) FROM probe").scalar() == 1
+
+
+def test_explicit_rollback_on_from_psycopg_connection_rolls_back(caller_connection: sqlite3.Connection) -> None:
+    """An explicit rollback() on the wrapper still rolls back the shared transaction."""
+    sa_connection = from_psycopg(caller_connection)
+    sa_connection.exec_driver_sql("INSERT INTO probe VALUES ('written through wrapper')")
+    sa_connection.rollback()
+
+    # --- Assert ---
+    assert not caller_connection.in_transaction
+    assert _committed_names(caller_connection) == []

@@ -2,6 +2,17 @@
 
 All notable changes to SQLDataclass will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **Closing the `from_psycopg()` connection keeps the caller's transaction** —
+  `close()` (also at the end of `with from_psycopg(cur) as conn:`) rolled back
+  the caller's psycopg transaction: the caller's uncommitted writes and the
+  writes made through the wrapper were gone, and a later `commit()` committed
+  nothing. Closing now leaves the transaction open; an explicit `rollback()`
+  on the wrapper still rolls back.
+
 ## [0.4.3] - 2026-11-20
 
 ### Changed

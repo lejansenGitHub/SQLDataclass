@@ -106,7 +106,7 @@ def test_psycopg3_uncommitted_writes_visible_via_sa() -> None:
 @pytest.mark.skipif(_DSN is None, reason=f"{_DSN_ENV_VAR} not set")
 @pytest.mark.skipif(_psycopg3_module() is None, reason="psycopg (v3) not installed")
 def test_psycopg3_sa_close_does_not_rollback_caller_tx() -> None:
-    """Garbage-collecting the SAConnection does NOT roll back the caller's transaction."""
+    """Closing the SAConnection does NOT roll back the caller's transaction."""
     psycopg = _psycopg3_module()
     _setup_probe_table(lambda: psycopg.connect(_DSN))
 
@@ -117,7 +117,7 @@ def test_psycopg3_sa_close_does_not_rollback_caller_tx() -> None:
 
         sa_conn = from_psycopg(cur)
         sa_conn.execute(text(f"SELECT count(*) FROM {_PROBE_TABLE}")).scalar()
-        sa_conn.close()  # would trigger pool reset; we disabled that
+        sa_conn.close()
 
         cur.execute(f"SELECT count(*) FROM {_PROBE_TABLE}")
 
