@@ -287,6 +287,9 @@ class RelationshipInfo:
     ``{relationship_name}_id``; the named local column is used as the join source.
     Note: this is the *local* column name on the parent model, not the
     ``target_table.target_col`` string used by ``Field(foreign_key=...)``.
+    On a collection it names the column on the child (one-to-many) or link model
+    (many-to-many) that references this model; it is required when several
+    columns there reference this model.
 
     ``polymorphic_fks`` (dict) — for N:1 polymorphic reference across several
     independent catalog tables. Maps each discriminator value to a
@@ -449,6 +452,14 @@ def Relationship(  # noqa: PLR0913  # documented kwargs surface
     column that already declares ``Field(foreign_key=...)`` pointing at the
     target). It suppresses the default auto-injection of ``{name}_id``.
 
+    Collection bound to one of several FK columns on the child or link model::
+
+        home_matches: list[Match] = Relationship(foreign_key="home_club_id")
+        friends: list[Person] = Relationship(link_model=Friendship, foreign_key="person_id")
+
+    On a collection, ``foreign_key`` names the column on the child or link model
+    that references this model; a link model's other FK leads to the target.
+
     Polymorphic reference (N:1 across catalog tables)::
 
         class Line(SQLDataclass, table=True):
@@ -577,7 +588,12 @@ def _inject_implicit_fk_fields(  # noqa: PLR0912  # branches scale with relation
         # and instead validate that the named local column exists.
         rel_default = namespace.get(field_name)
         rel_info = _get_rel_info(rel_default) if isinstance(rel_default, FieldInfo) else None
+        type_hint = resolved_hints.get(field_name)
+        inner = _unwrap_optional(type_hint)[0] if type_hint is not None else None
+
         if rel_info is not None and rel_info.foreign_key is not None:
+            if get_origin(inner) is list:
+                continue  # names a column on the child or link model, resolved when loading
             local_fk_name = rel_info.foreign_key
             if local_fk_name not in resolved_hints and local_fk_name not in annotations:
                 msg = (
@@ -606,11 +622,8 @@ def _inject_implicit_fk_fields(  # noqa: PLR0912  # branches scale with relation
         if fk_field_name in resolved_hints or fk_field_name in annotations:
             continue  # explicit FK already declared
 
-        type_hint = resolved_hints.get(field_name)
         if type_hint is None:
             continue
-
-        inner, _is_optional = _unwrap_optional(type_hint)
 
         # Skip collections (one-to-many / many-to-many) and unions (discriminated)
         if get_origin(inner) is list:
@@ -759,6 +772,8 @@ class _ResolvedRelationship:
     # Many-to-one only: OUTER (default) or INNER. Polymorphic/discriminated
     # variants always use OUTER because variants are mutually exclusive.
     join_type: JoinType = JoinType.OUTER
+    # Relationship(foreign_key=...); for collections the child / link column referencing this model.
+    foreign_key: str | None = None
 
 
 def _resolve_relationships(
@@ -818,6 +833,7 @@ def _resolve_relationships(
             order_by=rel_info.order_by,
             polymorphic_fks=rel_info.polymorphic_fks,
             join_type=rel_info.join_type,
+            foreign_key=rel_info.foreign_key,
         )
     return rels
 
@@ -1045,33 +1061,49 @@ def _hydrate_row(cls: Any, row_dict: dict[str, Any]) -> Any:
 _MODEL_REGISTRY: dict[str, Any] = {}
 
 
-def _get_pk_columns(cls: Any) -> list[Column[Any]]:
-    """Get the primary key column(s) for a table model."""
-    return list(cls.__table__.primary_key.columns)
+def _foreign_key_to(
+    table: Table,
+    referenced_table: Table,
+    field_name: str,
+    *,
+    column_name: str | None = None,
+    exclude: Column[Any] | None = None,
+) -> ForeignKey | None:
+    """Return the one FK on *table* that references *referenced_table*.
+
+    Only the column *column_name* is considered if given, *exclude* never. Raises ``TypeError``
+    instead of guessing when several FKs qualify or the named column has none.
+    """
+    candidates = [
+        foreign_key
+        for column in table.columns
+        if column is not exclude and (column_name is None or column.name == column_name)
+        for foreign_key in column.foreign_keys
+        if foreign_key.column.table is referenced_table
+    ]
+    if column_name is not None and not candidates:
+        msg = (
+            f"Relationship {field_name!r} names foreign_key={column_name!r}, "
+            f"but {table.name}.{column_name} has no foreign key to {referenced_table.name}"
+        )
+        raise TypeError(msg)
+    if len(candidates) > 1:
+        column_names = ", ".join(foreign_key.parent.name for foreign_key in candidates)
+        msg = (
+            f"Relationship {field_name!r} cannot choose between the foreign keys {column_names} "
+            f"of {table.name} to {referenced_table.name}; name the column that references this "
+            "model with Relationship(foreign_key=...)"
+        )
+        raise TypeError(msg)
+    return candidates[0] if candidates else None
 
 
-def _get_pk_value(obj: Any, pk_names: list[str]) -> Any:
-    """Get PK value as a scalar (single PK) or tuple (composite PK)."""
-    if len(pk_names) == 1:
-        return getattr(obj, pk_names[0])
-    return tuple(getattr(obj, name) for name in pk_names)
-
-
-def _find_fk_column(child_table: Table, parent_table: Table) -> Column[Any] | None:
-    """Find the FK column on child_table that references parent_table."""
-    # Fast path: check model registry for cached FK map
-    child_cls = _MODEL_REGISTRY.get(child_table.name)
-    if child_cls is not None:
-        fk_map: dict[str, Any] = getattr(child_cls, "__fk_map__", {})
-        cached: Column[Any] | None = fk_map.get(parent_table.name)
-        if cached is not None:
-            return cached
-    # Slow path: scan columns
-    for col in child_table.columns:
-        for fk in col.foreign_keys:
-            if fk.column.table is parent_table:
-                return col
-    return None
+def _parents_by_value(parents: list[Any], column_name: str) -> dict[Any, list[Any]]:
+    """Group *parents* by their value in *column_name*, the column a collection's FK references."""
+    parents_by_value: dict[Any, list[Any]] = {}
+    for parent in parents:
+        parents_by_value.setdefault(getattr(parent, column_name), []).append(parent)
+    return parents_by_value
 
 
 _MAX_IDS_PER_IN = 999
@@ -1110,7 +1142,7 @@ def _ensure_resolved(rel: _ResolvedRelationship) -> None:
     rel.target_types = [_resolve_forward_ref(t) for t in rel.target_types]
 
 
-def _populate_collections(  # noqa: PLR0912  # many relationship variants require many branches
+def _populate_collections(
     cls: Any,
     parents: list[Any],
     conn: Connection,
@@ -1134,13 +1166,6 @@ def _populate_collections(  # noqa: PLR0912  # many relationship variants requir
         return
 
     parent_table: Table = cls.__table__
-    pk_cols = _get_pk_columns(cls)
-    pk_names = [c.name for c in pk_cols]
-    pk_to_parents: dict[Any, list[Any]] = {}
-    for p in parents:
-        pk_val = _get_pk_value(p, pk_names)
-        pk_to_parents.setdefault(pk_val, []).append(p)
-
     all_loaded_children: list[Any] = []
 
     for field_name, rel in collection_rels.items():
@@ -1155,7 +1180,8 @@ def _populate_collections(  # noqa: PLR0912  # many relationship variants requir
                 field_name,
                 child_type=child_type,
                 parent_table=parent_table,
-                pk_to_parents=pk_to_parents,
+                parents=parents,
+                foreign_key=rel.foreign_key,
                 order_by=rel.order_by,
                 back_populates=rel.back_populates,
             )
@@ -1166,7 +1192,8 @@ def _populate_collections(  # noqa: PLR0912  # many relationship variants requir
                 target_type=child_type,
                 link_model=rel.link_model,
                 parent_table=parent_table,
-                pk_to_parents=pk_to_parents,
+                parents=parents,
+                foreign_key=rel.foreign_key,
                 order_by=rel.order_by,
             )
 
@@ -1204,12 +1231,13 @@ def _reload_scalar_relationships(objects: list[Any], cls: Any, conn: Connection)
         if not hasattr(target_type, "__table__"):
             continue
 
-        # Find FK column name on cls that references target
+        # Find FK column name on cls that references target, and the target column it references
         fk_field: str | None = None
         for col in cls.__table__.columns:
             for fk in col.foreign_keys:
                 if fk.column.table is target_type.__table__:
                     fk_field = col.name
+                    referenced_column = fk.column
                     break
             if fk_field:
                 break
@@ -1229,21 +1257,20 @@ def _reload_scalar_relationships(objects: list[Any], cls: Any, conn: Connection)
 
         # Load target objects in batch
         target_table: Table = target_type.__table__
-        target_pk = list(target_table.primary_key.columns)[0]
-        targets_by_pk: dict[Any, Any] = {}
-        for condition in _in_batches(target_pk, list(fk_values)):
+        targets_by_value: dict[Any, Any] = {}
+        for condition in _in_batches(referenced_column, list(fk_values)):
             result = conn.execute(sa_select(target_table).where(condition))
             keys = tuple(result.keys())
             build = _row_builder(target_type, keys)
-            pk_position = keys.index(target_pk.name)
-            targets_by_pk.update((row[pk_position], build(row)) for row in result)
+            referenced_position = keys.index(referenced_column.name)
+            targets_by_value.update((row[referenced_position], build(row)) for row in result)
 
         # Assign to objects
         for obj in objects:
             if getattr(obj, rel.field_name, None) is None:
                 fk_val = getattr(obj, fk_field, None)
-                if fk_val in targets_by_pk:
-                    object.__setattr__(obj, rel.field_name, targets_by_pk[fk_val])
+                if fk_val in targets_by_value:
+                    object.__setattr__(obj, rel.field_name, targets_by_value[fk_val])
 
 
 def _populate_scalar_chains(objects: list[Any], conn: Connection, *, _depth: int = 0) -> None:
@@ -1289,15 +1316,17 @@ def _load_one_to_many(  # noqa: PLR0913  # relationship loading needs all contex
     *,
     child_type: Any,
     parent_table: Table,
-    pk_to_parents: dict[Any, list[Any]],
+    parents: list[Any],
+    foreign_key: str | None = None,
     order_by: str | None = None,
     back_populates: str | None = None,
 ) -> None:
     """Load children for a one-to-many relationship."""
     child_table: Table = child_type.__table__
-    fk_col = _find_fk_column(child_table, parent_table)
-    if fk_col is None:
+    parent_foreign_key = _foreign_key_to(child_table, parent_table, field_name, column_name=foreign_key)
+    if parent_foreign_key is None:
         return
+    fk_col = parent_foreign_key.parent
     if back_populates is not None and back_populates not in child_type.__pydantic_fields__:
         msg = (
             f"back_populates={back_populates!r} names no field on {child_type.__name__}; "
@@ -1305,11 +1334,12 @@ def _load_one_to_many(  # noqa: PLR0913  # relationship loading needs all contex
         )
         raise TypeError(msg)
 
+    parents_by_value = _parents_by_value(parents, parent_foreign_key.column.name)
     query = sa_select(child_table)
     if order_by is not None and order_by in child_table.c:
         query = query.order_by(child_table.c[order_by])
     children_by_fk: dict[Any, list[Any]] = {}
-    for condition in _in_batches(fk_col, list(pk_to_parents)):
+    for condition in _in_batches(fk_col, list(parents_by_value)):
         result = conn.execute(query.where(condition))
         keys = tuple(result.keys())
         build = _row_builder(child_type, keys)
@@ -1317,8 +1347,8 @@ def _load_one_to_many(  # noqa: PLR0913  # relationship loading needs all contex
         for row in result:
             children_by_fk.setdefault(row[fk_position], []).append(build(row))
 
-    for pk_val, parent_list in pk_to_parents.items():
-        children = children_by_fk.get(pk_val, [])
+    for value, parent_list in parents_by_value.items():
+        children = children_by_fk.get(value, [])
         for parent in parent_list:
             object.__setattr__(parent, field_name, children)
             # Set back-reference on children → parent (no extra query needed)
@@ -1334,7 +1364,8 @@ def _load_many_to_many(  # noqa: PLR0913  # relationship loading needs all conte
     target_type: Any,
     link_model: Any,
     parent_table: Table,
-    pk_to_parents: dict[Any, list[Any]],
+    parents: list[Any],
+    foreign_key: str | None = None,
     order_by: str | None = None,
 ) -> None:
     """Load targets for a many-to-many relationship via a link table."""
@@ -1344,11 +1375,15 @@ def _load_many_to_many(  # noqa: PLR0913  # relationship loading needs all conte
     link_table: Table = link_model.__table__
     target_table: Table = target_type.__table__
 
-    # Find FK from link → parent (source) and link → target
-    source_fk_col = _find_fk_column(link_table, parent_table)
-    target_fk_col = _find_fk_column(link_table, target_table)
-    if source_fk_col is None or target_fk_col is None:
+    # Find FK from link → parent (source) and, on another link column, link → target
+    source_foreign_key = _foreign_key_to(link_table, parent_table, field_name, column_name=foreign_key)
+    if source_foreign_key is None:
         return
+    target_foreign_key = _foreign_key_to(link_table, target_table, field_name, exclude=source_foreign_key.parent)
+    if target_foreign_key is None:
+        return
+    source_fk_col = source_foreign_key.parent
+    parents_by_value = _parents_by_value(parents, source_foreign_key.column.name)
 
     # Find the PK column on target
     target_pk_cols = list(target_table.primary_key.columns)
@@ -1356,13 +1391,13 @@ def _load_many_to_many(  # noqa: PLR0913  # relationship loading needs all conte
         return
     target_pk = target_pk_cols[0]
 
-    # SELECT link.source_fk, target.* FROM link JOIN target ON link.target_fk = target.pk
-    # WHERE link.source_fk IN (parent pks)
+    # SELECT link.source_fk, target.* FROM link JOIN target ON link.target_fk = target.<referenced column>
+    # WHERE link.source_fk IN (parent values of the column source_fk references), in batches
     labeled_source_fk = source_fk_col.label("__link_source_fk__")
     target_labeled = [c.label(f"__target__{c.name}") for c in target_table.columns]
 
     query = sa_select(labeled_source_fk, *target_labeled).select_from(
-        link_table.join(target_table, target_fk_col == target_pk)
+        link_table.join(target_table, target_foreign_key.parent == target_foreign_key.column)
     )
     if order_by is not None and order_by in target_table.c:
         query = query.order_by(target_table.c[order_by])
@@ -1371,7 +1406,7 @@ def _load_many_to_many(  # noqa: PLR0913  # relationship loading needs all conte
     target_pk_name = target_pk.name
     target_cache: dict[Any, Any] = {}
     targets_by_source: dict[Any, list[Any]] = {}
-    for condition in _in_batches(source_fk_col, list(pk_to_parents)):
+    for condition in _in_batches(source_fk_col, list(parents_by_value)):
         for row_dict in _row_dicts(conn.execute(query.where(condition))):
             source_fk_val = row_dict["__link_source_fk__"]
             target_data = _extract_prefixed(row_dict, "__target__")
@@ -1380,8 +1415,8 @@ def _load_many_to_many(  # noqa: PLR0913  # relationship loading needs all conte
                 target_cache[pk_val] = _fast_construct(target_type, target_data)
             targets_by_source.setdefault(source_fk_val, []).append(target_cache[pk_val])
 
-    for pk_val, parent_list in pk_to_parents.items():
-        targets = targets_by_source.get(pk_val, [])
+    for value, parent_list in parents_by_value.items():
+        targets = targets_by_source.get(value, [])
         for parent in parent_list:
             object.__setattr__(parent, field_name, targets)
 
