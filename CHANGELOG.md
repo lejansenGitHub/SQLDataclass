@@ -2,6 +2,18 @@
 
 All notable changes to SQLDataclass will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **`SQLDataclass` fields may be named `c`, `metadata` or like a query
+  method** — a table model with a field named `c`, `metadata`, `select`,
+  `load_all`, `load_one`, `insert_many`, `update`, `delete`, `insert`,
+  `upsert`, `insert_if_absent` or `to_dict` could not be created or loaded:
+  `AttributeError: '...' object attribute 'c' is read-only`. Instances now
+  hold the field and the class keeps `Model.c`, `Model.metadata` and the
+  query methods, as `SQLModel` already did.
+
 ## [0.4.3] - 2026-11-20
 
 ### Changed
