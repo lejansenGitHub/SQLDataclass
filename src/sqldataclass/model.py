@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import re
 import types
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
@@ -639,22 +639,38 @@ def _inject_implicit_fk_fields(  # noqa: PLR0912  # branches scale with relation
         namespace[fk_field_name] = fk_field_info
 
 
-def _build_table(  # noqa: PLR0913  # internal builder, clarity over arg count
-    tablename: str,
+def _classify_fields(annotations: dict[str, Any], namespace: dict[str, Any]) -> tuple[set[str], set[str], set[str]]:
+    """Return the relationship, ``column=False`` and ``server_managed`` field names among *annotations*."""
+    relationship_fields: set[str] = set()
+    non_column_fields: set[str] = set()
+    server_managed_fields: set[str] = set()
+    for field_name in annotations:
+        default_val = namespace.get(field_name)
+        if _is_relationship(default_val):
+            relationship_fields.add(field_name)
+        elif isinstance(default_val, FieldInfo):
+            sa_info = _get_sa_info(default_val)
+            if sa_info is None:
+                continue
+            if not sa_info.column:
+                # column=False fields may or may not declare a default. If they don't,
+                # pydantic enforces required-at-construction via its own validator,
+                # which produces a clearer error path than a hand-rolled TypeError here.
+                non_column_fields.add(field_name)
+            if sa_info.server_managed:
+                server_managed_fields.add(field_name)
+    return relationship_fields, non_column_fields, server_managed_fields
+
+
+def _build_columns(
     resolved_hints: dict[str, Any],
     namespace: dict[str, Any],
-    target_metadata: MetaData,
     *,
     relationship_fields: set[str],
-    table_args: tuple[Any, ...] | None = None,
-) -> Table:
-    """Create a SQLAlchemy ``Table`` from resolved type hints and field defaults.
+) -> list[Column[Any]]:
+    """Build the columns for resolved type hints and their ``Field(...)`` options.
 
-    Fields in *relationship_fields* and fields with ``column=False`` are skipped.
-
-    *table_args* is the value of ``__table_args__`` on the model class, following
-    the SQLAlchemy convention: either a tuple of constraints/indexes optionally
-    ending with a dict of keyword arguments, or a plain dict of keyword arguments.
+    Fields in *relationship_fields*, ``ClassVar`` fields and fields with ``column=False`` are skipped.
     """
     columns: list[Column[Any]] = []
     for field_name, type_hint in resolved_hints.items():
@@ -671,7 +687,25 @@ def _build_table(  # noqa: PLR0913  # internal builder, clarity over arg count
         if sa_info is not None and not sa_info.column:
             continue
         columns.append(_build_sa_column(field_name, type_hint, sa_info))
+    return columns
 
+
+def _build_table(  # noqa: PLR0913  # internal builder, clarity over arg count
+    tablename: str,
+    resolved_hints: dict[str, Any],
+    namespace: dict[str, Any],
+    target_metadata: MetaData,
+    *,
+    relationship_fields: set[str],
+    table_args: tuple[Any, ...] | None = None,
+) -> Table:
+    """Create a SQLAlchemy ``Table`` from resolved type hints and field defaults.
+
+    *table_args* is the value of ``__table_args__`` on the model class, following
+    the SQLAlchemy convention: either a tuple of constraints/indexes optionally
+    ending with a dict of keyword arguments, or a plain dict of keyword arguments.
+    """
+    columns = _build_columns(resolved_hints, namespace, relationship_fields=relationship_fields)
     extra_args: tuple[Any, ...] = ()
     table_kwargs: dict[str, Any] = {}
     if table_args is not None:
@@ -685,6 +719,21 @@ def _build_table(  # noqa: PLR0913  # internal builder, clarity over arg count
                 extra_args = table_args
 
     return Table(tablename, target_metadata, *columns, *extra_args, **table_kwargs)
+
+
+def _fk_map(columns: Iterable[Column[Any]]) -> dict[str, Column[Any]]:
+    """Map each referenced table name to the local FK column, for fast lookups.
+
+    FK targets that do not exist yet (forward refs) are left out; callers then use the slow path.
+    """
+    fk_map: dict[str, Column[Any]] = {}
+    for col in columns:
+        for fk in col.foreign_keys:
+            try:
+                fk_map[fk.column.table.name] = col
+            except Exception:
+                pass  # target table not yet created, will use slow path
+    return fk_map
 
 
 # ---------------------------------------------------------------------------
@@ -1497,23 +1546,22 @@ def _build_sti_child(  # noqa: PLR0913, PLR0915  # single-table inheritance setu
         name.lower(),
     )
 
-    # Append child-specific columns to parent table
+    # Append child-specific columns to parent table, built like the columns of a plain table
     child_annotations = namespace.get("__annotations__", {})
     parent_table: Table = parent.__table__
-    existing_col_names = {c.name for c in parent_table.columns}
-
-    for field_name, type_hint in child_annotations.items():
-        if field_name in existing_col_names:
-            continue  # already on parent table
-        if _is_relationship(namespace.get(field_name)):
-            continue  # not a column
-        try:
-            col = _build_sa_column(field_name, type_hint, None)
-            # Force nullable since not all subtypes have this column
-            col.nullable = True
-            parent_table.append_column(col)
-        except TypeError:
-            pass  # unmappable type, skip
+    relationship_fields, non_column_fields, server_managed_fields = _classify_fields(child_annotations, namespace)
+    temp_for_hints = type.__new__(type, name, (object,), {**namespace, "__annotations__": child_annotations})
+    try:
+        resolved = get_type_hints(temp_for_hints)
+    except Exception:
+        resolved = dict(child_annotations)
+    _inject_implicit_fk_fields(resolved, namespace, child_annotations, relationship_fields)
+    new_column_hints = {field_name: hint for field_name, hint in resolved.items() if field_name not in parent_table.c}
+    for column in _build_columns(new_column_hints, namespace, relationship_fields=relationship_fields):
+        # Force nullable since not all subtypes have this column
+        column.nullable = True
+        parent_table.append_column(column)
+    child_relationships = _resolve_relationships(temp_for_hints, resolved, namespace)
 
     # Build pydantic dataclass: merge parent + child fields
     qualname = f"{namespace.get('__module__', '')}.{name}"
@@ -1553,10 +1601,16 @@ def _build_sti_child(  # noqa: PLR0913, PLR0915  # single-table inheritance setu
     dc_cls.__sqldataclass_inherit__ = True
     dc_cls.__sqldataclass_discriminator_column__ = discriminator_column
     dc_cls.__sqldataclass_discriminator_value__ = discriminator_value
-    dc_cls.__relationships__ = getattr(parent, "__relationships__", {})
+    dc_cls.__relationships__ = {**getattr(parent, "__relationships__", {}), **child_relationships}
+    dc_cls.__non_column_fields__ = getattr(parent, "__non_column_fields__", frozenset[str]()) | non_column_fields
+    dc_cls.__server_managed_columns__ = (
+        getattr(parent, "__server_managed_columns__", frozenset[str]()) | server_managed_fields
+    )
     dc_cls.metadata = getattr(parent, "metadata", MetaData())
     dc_cls.c = parent.__table__.c
-    dc_cls.__table_col_names__ = getattr(parent, "__table_col_names__", frozenset[str]())
+    mapped_columns = [column for column in parent_table.columns if column.name in dc_cls.__pydantic_fields__]
+    dc_cls.__fk_map__ = _fk_map(mapped_columns)
+    dc_cls.__table_col_names__ = frozenset(column.name for column in mapped_columns)
 
     # Register subtype for polymorphic loading
     parent_key = parent.__tablename__
@@ -1892,7 +1946,7 @@ def _find_metadata(bases: tuple[type, ...]) -> MetaData:
     return MetaData()
 
 
-def _build_sqldataclass(  # noqa: PLR0912, PLR0913, PLR0915  # metaclass builder is inherently complex
+def _build_sqldataclass(  # noqa: PLR0913, PLR0915  # metaclass builder is inherently complex
     mcs: type,
     name: str,
     bases: tuple[type, ...],
@@ -1909,26 +1963,8 @@ def _build_sqldataclass(  # noqa: PLR0912, PLR0913, PLR0915  # metaclass builder
     table_args = namespace.pop("__table_args__", None)
     target_metadata = _find_metadata(bases)
 
-    # Detect non-column, relationship, and server-managed fields
-    relationship_fields: set[str] = set()
-    non_column_fields: set[str] = set()
-    server_managed_fields: set[str] = set()
+    relationship_fields, non_column_fields, server_managed_fields = _classify_fields(annotations, namespace)
     resolved_rels: dict[str, _ResolvedRelationship] = {}
-    for field_name in annotations:
-        default_val = namespace.get(field_name)
-        if _is_relationship(default_val):
-            relationship_fields.add(field_name)
-        elif isinstance(default_val, FieldInfo):
-            sa_info = _get_sa_info(default_val)
-            if sa_info is None:
-                continue
-            if not sa_info.column:
-                # column=False fields may or may not declare a default. If they don't,
-                # pydantic enforces required-at-construction via its own validator,
-                # which produces a clearer error path than a hand-rolled TypeError here.
-                non_column_fields.add(field_name)
-            if sa_info.server_managed:
-                server_managed_fields.add(field_name)
 
     # Build SA table before pydantic transforms the class
     sa_table: Table | None = None
@@ -1991,16 +2027,7 @@ def _build_sqldataclass(  # noqa: PLR0912, PLR0913, PLR0915  # metaclass builder
         dc_cls.__tablename__ = tablename
         dc_cls.metadata = target_metadata
         dc_cls.c = sa_table.c
-        # Pre-compute FK map for fast lookups: {target_table_name: fk_column}
-        # Wrapped in try/except because FK targets may not exist yet (forward refs)
-        fk_map: dict[str, Column[Any]] = {}
-        for col in sa_table.columns:
-            for fk in col.foreign_keys:
-                try:
-                    fk_map[fk.column.table.name] = col
-                except Exception:
-                    pass  # target table not yet created, will use slow path
-        dc_cls.__fk_map__ = fk_map
+        dc_cls.__fk_map__ = _fk_map(sa_table.columns)
         dc_cls.__table_col_names__ = frozenset(c.name for c in sa_table.columns)
         dc_cls.__server_managed_columns__ = frozenset(server_managed_fields)
         _attach_convenience_methods(dc_cls)
@@ -2103,12 +2130,13 @@ def _apply_default_where(klass: Any, where: Any, apply: bool) -> Any:  # noqa: F
     return expr
 
 
-def _apply_discriminator_on_insert(klass: Any, flat: dict[str, Any]) -> dict[str, Any]:
-    """If klass is an inherited subtype, set the discriminator value on insert."""
-    if not getattr(klass, "__sqldataclass_inherit__", False):
-        return flat
-    flat[klass.__sqldataclass_discriminator_column__] = klass.__sqldataclass_discriminator_value__
-    return flat
+def _insert_values(instance: Any) -> dict[str, Any]:
+    """Column values every insert path writes for *instance*, with the STI discriminator set."""
+    klass = type(instance)
+    values = _flatten_for_table(instance)
+    if getattr(klass, "__sqldataclass_inherit__", False):
+        values[klass.__sqldataclass_discriminator_column__] = klass.__sqldataclass_discriminator_value__
+    return values
 
 
 def _insert_relationships(instance: Any, conn: Connection) -> None:
@@ -2507,7 +2535,7 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
         if getattr(klass, "__sqldataclass_is_jti_child__", False):
             _jti_insert_many(klass, objects, conn)
             return
-        rows = [_flatten_for_table(obj) for obj in objects]
+        rows = [_insert_values(obj) for obj in objects]
         _insert_many(conn, klass, rows)
 
     def _model_insert(self: Any, conn: Connection | None = None) -> None:
@@ -2529,7 +2557,7 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
             _jti_insert(self, conn)
             return
 
-        flat = _apply_discriminator_on_insert(type(self), _flatten_for_table(self))
+        flat = _insert_values(self)
         target_table = type(self).__table__
         result = conn.execute(target_table.insert().values(flat).returning(target_table))
         row = result.mappings().fetchone()
@@ -2550,7 +2578,7 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
             with _get_engine(type(self)).begin() as auto_conn:
                 _model_upsert(self, auto_conn, index_elements=index_elements)
                 return
-        flat = _flatten_for_table(self)
+        flat = _insert_values(self)
         _upsert_row_returning(conn, type(self), self, flat, index_elements=index_elements)
 
     def _model_insert_if_absent(
@@ -2582,7 +2610,7 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
                     conflict_columns=conflict_columns,
                 )
         _insert_relationships(self, conn)
-        flat = _apply_discriminator_on_insert(type(self), _flatten_for_table(self))
+        flat = _insert_values(self)
         return _insert_if_absent_returning(
             conn,
             type(self),

@@ -13,6 +13,17 @@ All notable changes to SQLDataclass will be documented in this file.
   relationship failed on Postgres with "number of parameters must be between
   0 and 65535"; SQLite raised "too many SQL variables" above its limit (999
   before 3.32, 32,766 after). The ids now go in batches of 999.
+- **Single-table inheritance children map their own fields like a plain
+  table** — child columns were built from the raw annotation alone: `unique`,
+  `index`, `foreign_key`, `sa_type`, `server_default`, `server_managed` and
+  `column=False` were ignored, string annotations (`from __future__ import
+  annotations`) and `Annotated[...]` fields got no column, a `Relationship()`
+  on the child was dropped, and child `dict`/`list` values were stored as
+  NULL. A child field whose type has no column mapping now raises `TypeError`
+  like on a plain table instead of being skipped silently.
+- **`insert_many()` and `upsert()` set the single-table discriminator** — the
+  rows were written with an empty discriminator, so `Child.load_all()` never
+  returned them.
 
 ## [0.4.3] - 2026-11-20
 
