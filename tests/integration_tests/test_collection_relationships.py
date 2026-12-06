@@ -7,6 +7,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.engine import Connection, Engine
 
 from sqldataclass import Field, Relationship, SQLDataclass, flatten_for_table
+from tests.util.sqlite import LOWEST_SQLITE_PARAMETER_LIMIT, lower_sqlite_parameter_limit
 
 # ---------------------------------------------------------------------------
 # One-to-many models (Team → Heroes)
@@ -90,6 +91,36 @@ class MtmTeamB(SQLDataclass, table=True):
     id: int | None = Field(default=None, primary_key=True)
     name: str = ""
     heroes: list[MtmHeroB] = Relationship(link_model=MtmLinkB)
+
+
+# ---------------------------------------------------------------------------
+# Many-to-many models whose shared targets have their own collection (Hero.tags, Tag.notes)
+# ---------------------------------------------------------------------------
+
+
+class BatchTagNote(SQLDataclass, table=True):
+    __tablename__ = "batch_tag_notes"
+    id: int | None = Field(default=None, primary_key=True)
+    tag_id: int = Field(foreign_key="batch_tags.id")
+
+
+class BatchTag(SQLDataclass, table=True):
+    __tablename__ = "batch_tags"
+    id: int | None = Field(default=None, primary_key=True)
+    notes: list[BatchTagNote] = Relationship(order_by="id")
+
+
+class BatchHeroTagLink(SQLDataclass, table=True):
+    __tablename__ = "batch_hero_tag_links"
+    id: int | None = Field(default=None, primary_key=True)
+    hero_id: int = Field(foreign_key="batch_heroes.id")
+    tag_id: int = Field(foreign_key="batch_tags.id")
+
+
+class BatchHero(SQLDataclass, table=True):
+    __tablename__ = "batch_heroes"
+    id: int | None = Field(default=None, primary_key=True)
+    tags: list[BatchTag] = Relationship(link_model=BatchHeroTagLink, order_by="id")
 
 
 # ---------------------------------------------------------------------------
@@ -347,3 +378,50 @@ class TestCollectionEdgeCases:
         assert "teams" not in flat
         assert flat["id"] == 1
         assert flat["name"] == "Wolverine"
+
+
+# ---------------------------------------------------------------------------
+# More parents than the database binds parameters per statement
+# ---------------------------------------------------------------------------
+
+
+def test_one_to_many_over_parameter_limit_loads_every_parents_children(conn: Connection) -> None:
+    """More teams than one statement may bind still each get exactly their own heroes, in order."""
+    # --- Input ---
+    lower_sqlite_parameter_limit(conn)
+    team_ids = range(1, LOWEST_SQLITE_PARAMETER_LIMIT + 2)
+    conn.execute(OtmTeam.__table__.insert(), [{"id": team_id, "name": ""} for team_id in team_ids])
+    conn.execute(
+        OtmHero.__table__.insert(),
+        [{"id": team_id * 2 + offset, "name": "", "team_id": team_id} for team_id in team_ids for offset in (0, 1)],
+    )
+
+    # --- Act ---
+    teams = OtmTeam.load_all(conn, order_by=OtmTeam.c.id)
+
+    # --- Assert ---
+    assert [[hero.id for hero in team.heroes] for team in teams] == [
+        [team_id * 2, team_id * 2 + 1] for team_id in team_ids
+    ]
+
+
+def test_many_to_many_over_parameter_limit_shares_targets_across_batches(conn: Connection) -> None:
+    """Heroes above the limit get their tags; a tag is one object and its notes load once."""
+    # --- Input ---
+    lower_sqlite_parameter_limit(conn)
+    hero_ids = range(1, LOWEST_SQLITE_PARAMETER_LIMIT + 2)
+    conn.execute(BatchTag.__table__.insert(), [{"id": 1}, {"id": 2}])
+    conn.execute(BatchTagNote.__table__.insert(), [{"id": 1, "tag_id": 1}, {"id": 2, "tag_id": 1}])
+    conn.execute(BatchHero.__table__.insert(), [{"id": hero_id} for hero_id in hero_ids])
+    conn.execute(
+        BatchHeroTagLink.__table__.insert(),
+        [{"hero_id": hero_id, "tag_id": tag_id} for hero_id in hero_ids for tag_id in (1, 2)],
+    )
+
+    # --- Act ---
+    heroes = BatchHero.load_all(conn, order_by=BatchHero.c.id)
+
+    # --- Assert ---
+    assert [[tag.id for tag in hero.tags] for hero in heroes] == [[1, 2]] * len(hero_ids)
+    assert len({id(hero.tags[0]) for hero in heroes}) == 1
+    assert [note.id for note in heroes[-1].tags[0].notes] == [1, 2]

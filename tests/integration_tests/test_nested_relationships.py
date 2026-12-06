@@ -7,6 +7,7 @@ from sqlalchemy import create_engine
 
 import sqldataclass.model as _model
 from sqldataclass import Field, Relationship, SQLDataclass, insert_row
+from tests.util.sqlite import LOWEST_SQLITE_PARAMETER_LIMIT, lower_sqlite_parameter_limit
 
 # League → Team → Hero (3 levels)
 
@@ -104,3 +105,26 @@ class TestNestedRelationships:
         assert league is not None
         empty_team = next(t for t in league.teams if t.name == "Empty Team")
         assert empty_team.heroes == []
+
+
+def test_scalar_chain_over_parameter_limit_loads_every_league() -> None:
+    """Hero → team → league fills each league when the teams name more leagues than one statement may bind."""
+    # --- Input ---
+    engine = create_engine("sqlite:///:memory:")
+    SQLDataclass.metadata.create_all(engine)
+    ids = range(1, LOWEST_SQLITE_PARAMETER_LIMIT + 2)
+    with engine.begin() as conn:
+        lower_sqlite_parameter_limit(conn)
+        conn.execute(
+            NstLeague.__table__.insert(), [{"id": league_id, "name": f"league {league_id}"} for league_id in ids]
+        )
+        conn.execute(NstTeam.__table__.insert(), [{"id": team_id, "name": "", "league_id": team_id} for team_id in ids])
+        conn.execute(NstHero.__table__.insert(), [{"id": hero_id, "name": "", "team_id": hero_id} for hero_id in ids])
+
+        # --- Act ---
+        heroes = NstHero.load_all(conn, order_by=NstHero.c.id)
+
+    # --- Assert ---
+    assert [hero.team.league.name for hero in heroes if hero.team and hero.team.league] == [
+        f"league {league_id}" for league_id in ids
+    ]
