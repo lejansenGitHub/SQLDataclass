@@ -33,7 +33,9 @@ Discriminated unions::
 
 from __future__ import annotations
 
+import builtins
 import re
+import sys
 import types
 from contextvars import ContextVar
 from copy import deepcopy
@@ -1048,6 +1050,39 @@ def _ensure_resolved(rel: _ResolvedRelationship) -> None:
     rel.target_types = [_resolve_forward_ref(t) for t in rel.target_types]
 
 
+class _UndefinedNamesAsForwardRefs(dict[str, Any]):
+    """Eval namespace in which a name that is not defined (yet) evaluates to itself as a string."""
+
+    def __missing__(self, name: str) -> Any:
+        return getattr(builtins, name, name)
+
+
+def _type_hints_keeping_forward_refs(temp_cls: type) -> dict[str, Any]:
+    """Resolve the annotations of *temp_cls*, keeping names of models defined later as string forward references.
+
+    ``get_type_hints`` fails as a whole when one annotation names a model defined later. The fallback
+    evaluates each string annotation (``from __future__ import annotations``) on its own, so ``list[Hero]``
+    becomes ``list["Hero"]``, the shape written by hand without the import, whose string target
+    ``_resolve_forward_ref`` replaces on first load. Module globals win over the class body, as in
+    ``get_type_hints``. An annotation that still fails to evaluate stays as written.
+    """
+    try:
+        return get_type_hints(temp_cls)
+    except Exception:
+        pass
+    module_globals = getattr(sys.modules.get(temp_cls.__module__), "__dict__", {})
+    names = _UndefinedNamesAsForwardRefs({**vars(temp_cls), **module_globals})
+    hints: dict[str, Any] = {}
+    for field_name, annotation in vars(temp_cls)["__annotations__"].items():
+        hints[field_name] = annotation
+        if isinstance(annotation, str):
+            try:
+                hints[field_name] = eval(annotation, {}, names)
+            except Exception:
+                pass
+    return hints
+
+
 def _populate_collections(  # noqa: PLR0912  # many relationship variants require many branches
     cls: Any,
     parents: list[Any],
@@ -1795,10 +1830,7 @@ def _build_jti_child(  # noqa: PLR0912, PLR0913, PLR0915  # joined-table inherit
         if k not in child_relationship_fields and k not in child_non_column_fields
     }
     temp_for_hints = type.__new__(type, name, (object,), {**namespace, "__annotations__": column_annotations})
-    try:
-        child_resolved = get_type_hints(temp_for_hints)
-    except Exception:
-        child_resolved = dict(column_annotations)
+    child_resolved = _type_hints_keeping_forward_refs(temp_for_hints)
 
     child_columns: list[Column[Any]] = []
     # PK/FK column referencing parent PK
@@ -1832,10 +1864,7 @@ def _build_jti_child(  # noqa: PLR0912, PLR0913, PLR0915  # joined-table inherit
     resolved_rels: dict[str, _ResolvedRelationship] = {}
     if child_relationship_fields:
         temp_merged = type.__new__(type, name, (object,), {**namespace, "__annotations__": merged_annotations})
-        try:
-            merged_resolved = get_type_hints(temp_merged)
-        except Exception:
-            merged_resolved = dict(merged_annotations)
+        merged_resolved = _type_hints_keeping_forward_refs(temp_merged)
         resolved_rels = _resolve_relationships(temp_merged, merged_resolved, namespace)
 
     # --- Build pydantic dataclass ---
@@ -1928,10 +1957,7 @@ def _build_sqldataclass(  # noqa: PLR0912, PLR0913, PLR0915  # metaclass builder
     if table:
         # Resolve type hints using a temporary class (needed for forward refs)
         temp_for_hints = type.__new__(type, name, (object,), {**namespace, "__annotations__": annotations})
-        try:
-            resolved = get_type_hints(temp_for_hints)
-        except Exception:
-            resolved = dict(annotations)
+        resolved = _type_hints_keeping_forward_refs(temp_for_hints)
 
         # Auto-create implicit FK fields for many-to-one relationships
         _inject_implicit_fk_fields(resolved, namespace, annotations, relationship_fields)
