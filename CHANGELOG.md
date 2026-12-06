@@ -32,6 +32,17 @@ All notable changes to SQLDataclass will be documented in this file.
   of rows with the same columns now gets its own statement. Joined-table
   inheritance `insert_many()` wrote explicit NULL into server-default columns
   where `insert()` let the database fill them; both now share one path.
+- **Collections load through the foreign key they mean** — a self-referential
+  many-to-many (friends) returned each person as their own friend, and a
+  one-to-many whose child has two FKs to the parent (home and away club) was
+  filled through whichever FK came first. `Relationship(foreign_key=...)` on a
+  collection now names the column on the child or link model that references
+  this model (it raised `TypeError` before); a link model's other FK leads to
+  the target. Loading raises `TypeError` instead of guessing when several
+  columns qualify. Collections and nested many-to-one reloads also match FK
+  values against the column the FK references instead of the primary key, so
+  an FK to a unique non-PK column no longer attaches children to the parent
+  whose id equals that value.
 
 ## [0.4.3] - 2026-11-20
 
