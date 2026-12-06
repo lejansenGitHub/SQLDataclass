@@ -60,6 +60,19 @@ All notable changes to SQLDataclass will be documented in this file.
   unchanged, and still returned 1. The matching ids are now found once and
   every table is updated on those rows (in batches of 999). A misspelled key
   now raises `CompileError` like on a plain table, instead of updating nothing.
+- **Inheritance children keep the parent's class-level configuration** —
+  single- and joined-table children are built without their parent in the MRO
+  and lost what the parent set on the class: `__default_where__` (a child's
+  `update()` and `delete()` also hit soft-deleted rows), a per-model `bind()`
+  (child writes went to the global engine) and `server_managed` columns
+  (written on insert, accepted by `update()`). Single-table children also lost
+  the many-to-one link (`insert()` inserted the owner but left `owner_id`
+  empty) and `column=False` fields (`insert()` raised `CompileError`).
+  Joined-table children dropped the parent's relationships (no cascade on
+  insert, `None` on load), got no implicit `{name}_id` column for a
+  many-to-one of their own, and left the parent's list and dict columns out
+  of `to_dict()`. Class attributes a child does not set now come from its
+  parent.
 
 ## [0.4.3] - 2026-11-20
 
