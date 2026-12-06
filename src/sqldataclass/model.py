@@ -1336,9 +1336,42 @@ def _load_many_to_many(  # noqa: PLR0913  # relationship loading needs all conte
 _BUILDING: set[str] = set()
 
 
+class _ClassAttributeOverSlot:
+    """Class access returns the class attribute, instance access the field's slot."""
+
+    __slots__ = ("class_attribute", "slot")
+
+    def __init__(self, class_attribute: Any, slot: types.MemberDescriptorType) -> None:
+        self.class_attribute = class_attribute
+        self.slot = slot
+
+    def __get__(self, instance: object, owner: type | None = None) -> Any:
+        if instance is not None:
+            return self.slot.__get__(instance, owner)
+        class_attribute_getter = getattr(type(self.class_attribute), "__get__", None)
+        if class_attribute_getter is None:
+            return self.class_attribute
+        return class_attribute_getter(self.class_attribute, None, owner)
+
+    def __set__(self, instance: object, value: Any) -> None:
+        self.slot.__set__(instance, value)
+
+
 @dataclass_transform(kw_only_default=True, field_specifiers=(Field, Relationship))
 class SQLDataclassMeta(type):
     """Metaclass that transforms a class into a pydantic dataclass with an optional SA table."""
+
+    if not TYPE_CHECKING:
+
+        def __setattr__(cls, name: str, value: Any) -> None:
+            """Keep a field's slot when a class attribute of the same name (``c``, ``metadata``, ...) is attached.
+
+            Runtime only, so type checkers keep flagging unknown class attributes.
+            """
+            slot = cls.__dict__.get(name)
+            if isinstance(slot, types.MemberDescriptorType):
+                value = _ClassAttributeOverSlot(value, slot)
+            super().__setattr__(name, value)
 
     def __new__(  # noqa: PLR0913  # every class keyword is part of the public model-definition API
         mcs,
