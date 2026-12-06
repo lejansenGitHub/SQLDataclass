@@ -43,6 +43,16 @@ All notable changes to SQLDataclass will be documented in this file.
   values against the column the FK references instead of the primary key, so
   an FK to a unique non-PK column no longer attaches children to the parent
   whose id equals that value.
+- **Models with the same table name in two schemas stay apart** — the model
+  and single-table-inheritance registries were keyed by the bare table name.
+  With `hero`/`team` in the schemas `live` and `archive`, loading a live team
+  joined on the archive hero's foreign key: a cartesian product, every live
+  hero repeated once per archive hero. Two STI hierarchies on same-named
+  tables built rows as the other hierarchy's classes and lost their fields.
+  Generated foreign keys (implicit `{name}_id`, the joined-inheritance child
+  key) dropped the target's schema, so `create_all` raised
+  `NoReferencedTableError`. Registries and generated foreign keys now use the
+  schema-qualified table name.
 
 ## [0.4.3] - 2026-11-20
 
