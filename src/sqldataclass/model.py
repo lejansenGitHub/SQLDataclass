@@ -34,6 +34,7 @@ Discriminated unions::
 from __future__ import annotations
 
 import re
+import sys
 import types
 from contextvars import ContextVar
 from copy import deepcopy
@@ -48,6 +49,7 @@ from typing import (
     Annotated,
     Any,
     ClassVar,
+    ForwardRef,
     Literal,
     Self,
     Sequence,
@@ -709,6 +711,11 @@ class _ResolvedRelationship:
     join_type: JoinType = JoinType.OUTER
 
 
+def _forward_ref_name(target_type: Any) -> Any:
+    """Return a ``ForwardRef`` target as its name, the form ``_resolve_forward_ref`` looks up later."""
+    return target_type.__forward_arg__ if isinstance(target_type, ForwardRef) else target_type
+
+
 def _resolve_relationships(
     cls: Any,
     annotations: dict[str, Any],
@@ -757,7 +764,7 @@ def _resolve_relationships(
 
         rels[field_name] = _ResolvedRelationship(
             field_name=field_name,
-            target_types=target_types,
+            target_types=[_forward_ref_name(target_type) for target_type in target_types],
             discriminator=rel_info.discriminator,
             is_optional=is_optional or kind in ("many_to_one", "polymorphic_fk"),
             kind=kind,
@@ -1336,6 +1343,23 @@ def _load_many_to_many(  # noqa: PLR0913  # relationship loading needs all conte
 _BUILDING: set[str] = set()
 
 
+def _class_body_annotations(namespace: dict[str, Any]) -> dict[str, Any]:
+    """Return the annotations of a class body before the class exists.
+
+    CPython 3.14 (PEP 649) puts a lazy annotate function into the namespace instead of ``__annotations__``.
+    ``Format.FORWARDREF`` evaluates it like an eager class body but keeps undefined names as forward references.
+    The metaclass stores the result as ``__annotations__``, which the builders read, merge and extend.
+    """
+    annotations: dict[str, Any] = namespace.get("__annotations__", {})
+    if sys.version_info >= (3, 14) and "__annotations__" not in namespace:
+        import annotationlib
+
+        annotate = annotationlib.get_annotate_from_class_namespace(namespace)
+        if annotate is not None:
+            annotations = annotationlib.call_annotate_function(annotate, annotationlib.Format.FORWARDREF)
+    return annotations
+
+
 @dataclass_transform(kw_only_default=True, field_specifiers=(Field, Relationship))
 class SQLDataclassMeta(type):
     """Metaclass that transforms a class into a pydantic dataclass with an optional SA table."""
@@ -1362,6 +1386,8 @@ class SQLDataclassMeta(type):
             if getattr(base, "__sqlmodel_is_basemodel__", False):
                 msg = f"{name} cannot inherit from both SQLDataclass and SQLModel. Use composition instead."
                 raise TypeError(msg)
+
+        namespace["__annotations__"] = _class_body_annotations(namespace)
 
         # Single-table inheritance: auto-detect if parent has __discriminator__
         sti_parent = _find_sti_parent(bases)
