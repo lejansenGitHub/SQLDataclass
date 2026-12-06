@@ -646,7 +646,7 @@ def _inject_implicit_fk_fields(  # noqa: PLR0912  # branches scale with relation
         pk_name = pk_cols[0]
 
         # Inject the FK field
-        fk_target = f"{target_tablename}.{pk_name}"
+        fk_target = f"{target_table.fullname}.{pk_name}"
         fk_field_info = Field(default=None, foreign_key=fk_target)
         resolved_hints[fk_field_name] = int | None
         annotations[fk_field_name] = "int | None"
@@ -736,7 +736,7 @@ def _build_table(  # noqa: PLR0913  # internal builder, clarity over arg count
 
 
 def _fk_map(columns: Iterable[Column[Any]]) -> dict[str, Column[Any]]:
-    """Map each referenced table name to the local FK column, for fast lookups.
+    """Map each referenced table's ``fullname`` to the local FK column, for fast lookups.
 
     FK targets that do not exist yet (forward refs) are left out; callers then use the slow path.
     """
@@ -744,7 +744,7 @@ def _fk_map(columns: Iterable[Column[Any]]) -> dict[str, Column[Any]]:
     for col in columns:
         for fk in col.foreign_keys:
             try:
-                fk_map[fk.column.table.name] = col
+                fk_map[fk.column.table.fullname] = col
             except Exception:
                 pass  # target table not yet created, will use slow path
     return fk_map
@@ -1059,6 +1059,7 @@ def _hydrate_row(cls: Any, row_dict: dict[str, Any]) -> Any:
 # ---------------------------------------------------------------------------
 
 _MODEL_REGISTRY: dict[str, Any] = {}
+"""Maps ``Table.fullname`` (``schema.table``, or the bare name without a schema) → model class."""
 
 
 def _foreign_key_to(
@@ -1117,18 +1118,20 @@ def _in_batches(column: ColumnElement[Any], values: Sequence[Any]) -> Iterator[C
 
 
 def _resolve_forward_ref(tp: Any) -> Any:
-    """Resolve a string forward reference to a model class via the registry."""
+    """Resolve a string forward reference to a model class via the registry.
+
+    Tries the registry key (``schema.table`` or a schema-less table name) and its snake case,
+    then the bare table name of schema-qualified models, then the class name.
+    """
     if isinstance(tp, str):
-        # Try direct tablename lookup
-        resolved = _MODEL_REGISTRY.get(tp)
-        if resolved is not None:
-            return resolved
-        # Try snake_case conversion
-        snake = _default_tablename(tp)
-        resolved = _MODEL_REGISTRY.get(snake)
-        if resolved is not None:
-            return resolved
-        # Try class name match
+        snake_case_name = _default_tablename(tp)
+        for key in (tp, snake_case_name):
+            resolved = _MODEL_REGISTRY.get(key)
+            if resolved is not None:
+                return resolved
+        for registered_cls in _MODEL_REGISTRY.values():
+            if registered_cls.__tablename__ in (tp, snake_case_name):
+                return registered_cls
         for registered_cls in _MODEL_REGISTRY.values():
             if registered_cls.__name__ == tp:
                 return registered_cls
@@ -1535,7 +1538,7 @@ def _make_migration_validator(
 
 
 _STI_REGISTRY: dict[str, dict[str, Any]] = {}
-"""Maps parent tablename → {discriminator_value: child_class}."""
+"""Maps the parent's ``Table.fullname`` → {discriminator_value: child_class}."""
 
 
 def _find_sti_parent(bases: tuple[type, ...]) -> Any | None:
@@ -1649,7 +1652,7 @@ def _build_sti_child(  # noqa: PLR0913, PLR0915  # single-table inheritance setu
     dc_cls.__table_col_names__ = frozenset(column.name for column in mapped_columns)
 
     # Register subtype for polymorphic loading
-    parent_key = parent.__tablename__
+    parent_key = parent.__table__.fullname
     _STI_REGISTRY.setdefault(parent_key, {})[discriminator_value] = dc_cls
 
     # Store registry ref on parent for polymorphic load_all
@@ -1900,7 +1903,9 @@ def _build_jti_child(  # noqa: PLR0912, PLR0913, PLR0915  # joined-table inherit
     child_columns: list[Column[Any]] = []
     # PK/FK column referencing parent PK
     child_columns.append(
-        Column(pk_name, type(parent_pk_col.type)(), ForeignKey(f"{parent.__tablename__}.{pk_name}"), primary_key=True)
+        Column(
+            pk_name, type(parent_pk_col.type)(), ForeignKey(f"{parent.__table__.fullname}.{pk_name}"), primary_key=True
+        )
     )
     # Child-specific data columns
     for field_name, type_hint in child_resolved.items():
@@ -1961,14 +1966,14 @@ def _build_jti_child(  # noqa: PLR0912, PLR0913, PLR0915  # joined-table inherit
     for col in child_table.columns:
         for fk in col.foreign_keys:
             try:
-                fk_map[fk.column.table.name] = col
+                fk_map[fk.column.table.fullname] = col
             except Exception:
                 pass
     dc_cls.__fk_map__ = fk_map
     dc_cls.__table_col_names__ = frozenset(c.name for c in child_table.columns)
 
     _attach_convenience_methods(dc_cls)
-    _MODEL_REGISTRY[tablename] = dc_cls
+    _MODEL_REGISTRY[child_table.fullname] = dc_cls
 
     return dc_cls
 
@@ -2068,7 +2073,7 @@ def _build_sqldataclass(  # noqa: PLR0913, PLR0915  # metaclass builder is inher
         dc_cls.__server_managed_columns__ = frozenset(server_managed_fields)
         _attach_convenience_methods(dc_cls)
         # Register for forward reference resolution
-        _MODEL_REGISTRY[tablename] = dc_cls
+        _MODEL_REGISTRY[sa_table.fullname] = dc_cls
     else:
         dc_cls.metadata = target_metadata
 
@@ -2216,7 +2221,7 @@ def _insert_many_to_one_relationship(
     if pk_value is None:
         related.insert(conn)
         pk_value = getattr(related, pk_name)
-    fk_col = fk_map.get(target_table.name)
+    fk_col = fk_map.get(target_table.fullname)
     if fk_col is not None:
         object.__setattr__(instance, fk_col.name, pk_value)
 
