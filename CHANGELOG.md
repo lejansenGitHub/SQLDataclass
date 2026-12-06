@@ -2,6 +2,18 @@
 
 All notable changes to SQLDataclass will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **Models that reference each other work with `from __future__ import
+  annotations`** — a model whose relationship names a model defined later in
+  the module (`heroes: list[Hero]` before `class Hero`) failed at import with
+  "Cannot map Python type 'int' to a SQLAlchemy column type". Column
+  annotations now resolve, and the relationship target stays a forward
+  reference until the first load, as with `list["Hero"]` without the import.
+  Joined-table inheritance children are fixed the same way.
+
 ## [0.4.3] - 2026-11-20
 
 ### Changed
