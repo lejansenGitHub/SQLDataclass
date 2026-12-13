@@ -33,10 +33,12 @@ Discriminated unions::
 
 from __future__ import annotations
 
+import inspect
 import re
 import types
+from collections.abc import Callable, Iterable
 from contextvars import ContextVar
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from dataclasses import fields as dc_fields
 from datetime import date, datetime, time
@@ -59,7 +61,7 @@ from typing import (
 )
 from uuid import UUID
 
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import ConfigDict, TypeAdapter, field_serializer, field_validator, model_serializer, model_validator
 from pydantic import Field as PydanticField
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 from pydantic.fields import FieldInfo
@@ -1462,7 +1464,65 @@ def _resolve_frozen(parent: Any, *, frozen: bool | None) -> bool:
     return bool(parent.__dataclass_params__.frozen) if frozen is None else frozen
 
 
-def _build_sti_child(  # noqa: PLR0913, PLR0915  # single-table inheritance setup is inherently complex
+def _inherited_fields(parent: Any, field_names: Iterable[str]) -> tuple[dict[str, Any], dict[str, FieldInfo]]:
+    """Annotations and complete field definitions of the parent's fields, for a detached child.
+
+    Inheritance children are rebuilt without their parent in the MRO, so each
+    parent ``FieldInfo`` is copied whole: default, ``Field(...)`` settings and
+    ``Annotated`` metadata (which it already carries) travel together.
+    """
+    annotations: dict[str, Any] = {}
+    field_infos: dict[str, FieldInfo] = {}
+    for field_name in field_names:
+        parent_info: FieldInfo = parent.__pydantic_fields__[field_name]
+        field_info = copy(parent_info)
+        field_info.metadata = list(parent_info.metadata)
+        annotations[field_name] = parent_info.annotation
+        field_infos[field_name] = field_info
+    return annotations, field_infos
+
+
+def _inherited_decorators(parent: Any, field_names: set[str], *, include_model_level: bool) -> dict[str, Any]:
+    """The parent's validators and serializers, decorated again for a detached child.
+
+    Field-level ones keep only the fields the child still has. Model-level ones
+    are skipped for subset views, whose validators may read removed fields.
+    """
+    decorators = parent.__pydantic_decorators__
+    redecorators: dict[str, Callable[[Any], Any]] = {}
+    for name, decorator in decorators.field_validators.items():
+        info = decorator.info
+        fields = [field for field in info.fields if field in field_names]
+        if fields:
+            schema_input: dict[str, Any] = {}
+            if info.json_schema_input_type is not PydanticUndefined:
+                schema_input["json_schema_input_type"] = info.json_schema_input_type
+            redecorators[name] = field_validator(
+                *fields, mode=info.mode, check_fields=info.check_fields, **schema_input
+            )
+    for name, decorator in decorators.field_serializers.items():
+        info = decorator.info
+        fields = [field for field in info.fields if field in field_names]
+        if fields:
+            redecorators[name] = field_serializer(
+                *fields,
+                mode=info.mode,
+                return_type=info.return_type,
+                when_used=info.when_used,
+                check_fields=info.check_fields,
+            )
+    if include_model_level:
+        for name, decorator in decorators.model_validators.items():
+            redecorators[name] = model_validator(mode=decorator.info.mode)
+        for name, decorator in decorators.model_serializers.items():
+            info = decorator.info
+            redecorators[name] = model_serializer(
+                mode=info.mode, when_used=info.when_used, return_type=info.return_type
+            )
+    return {name: redecorate(inspect.getattr_static(parent, name)) for name, redecorate in redecorators.items()}
+
+
+def _build_sti_child(  # noqa: PLR0913  # single-table inheritance setup is inherently complex
     mcs: type,
     name: str,
     bases: tuple[type, ...],
@@ -1507,22 +1567,18 @@ def _build_sti_child(  # noqa: PLR0913, PLR0915  # single-table inheritance setu
     qualname = f"{namespace.get('__module__', '')}.{name}"
     _BUILDING.add(qualname)
     try:
-        parent_annotations: dict[str, Any] = {}
-        if hasattr(parent, "__pydantic_fields__"):
-            for field_name, field_info in parent.__pydantic_fields__.items():
-                parent_annotations[field_name] = field_info.annotation
-
+        inherited_names = [
+            field_name for field_name in parent.__pydantic_fields__ if field_name not in child_annotations
+        ]
+        parent_annotations, parent_field_infos = _inherited_fields(parent, inherited_names)
         merged_annotations = {**parent_annotations, **child_annotations}
         namespace["__annotations__"] = merged_annotations
-
-        # Copy parent defaults for fields not overridden by child
-        for field_name in parent_annotations:
-            if field_name not in namespace and hasattr(parent, "__pydantic_fields__"):
-                pfield = parent.__pydantic_fields__[field_name]
-                if pfield.default is not PydanticUndefined:
-                    namespace[field_name] = pfield.default
-                elif pfield.default_factory is not None:
-                    namespace[field_name] = PydanticField(default_factory=pfield.default_factory)
+        for field_name, field_info in parent_field_infos.items():
+            namespace.setdefault(field_name, field_info)
+        for decorator_name, decorator in _inherited_decorators(
+            parent, set(merged_annotations), include_model_level=True
+        ).items():
+            namespace.setdefault(decorator_name, decorator)
 
         clean_bases = tuple(b for b in bases if not isinstance(b, SQLDataclassMeta)) or (object,)
         cls: Any = type.__new__(mcs, name, clean_bases, namespace)
@@ -1561,7 +1617,7 @@ def _build_sti_child(  # noqa: PLR0913, PLR0915  # single-table inheritance setu
     return dc_cls
 
 
-def _build_response_model(  # noqa: PLR0912, PLR0913, PLR0915  # subset-view builder; include/exclude composition adds branches
+def _build_response_model(  # noqa: PLR0913  # subset-view builder; include/exclude composition adds branches
     mcs: type,
     name: str,
     bases: tuple[type, ...],
@@ -1597,29 +1653,17 @@ def _build_response_model(  # noqa: PLR0912, PLR0913, PLR0915  # subset-view bui
             msg = f"{name}: include contains fields not present on parent or child: {unknown_include}"
             raise TypeError(msg)
 
-    # Merge parent annotations + defaults into child namespace (same approach as _build_sti_child)
-    # Use get_type_hints with include_extras=True to preserve Annotated metadata (e.g. UnitMeta),
-    # since pydantic's field_info.annotation strips the Annotated wrapper.
     parent_relationships: set[str] = set(getattr(parent, "__relationships__", {}))
 
-    parent_annotations: dict[str, Any] = {}
-    original_hints = get_type_hints(parent, include_extras=True) if hasattr(parent, "__pydantic_fields__") else {}
-    for field_name in parent.__pydantic_fields__ if hasattr(parent, "__pydantic_fields__") else ():
-        if field_name in parent_relationships:
-            continue  # response models don't inherit relationships
-        if field_name in original_hints:
-            parent_annotations[field_name] = original_hints[field_name]
-
+    inherited_names = [
+        field_name
+        for field_name in parent.__pydantic_fields__
+        if field_name not in parent_relationships and field_name not in child_annotations
+    ]
+    parent_annotations, parent_field_infos = _inherited_fields(parent, inherited_names)
     merged_annotations = {**parent_annotations, **child_annotations}
-
-    # Copy parent defaults for fields not overridden by child
-    for field_name in parent_annotations:
-        if field_name not in namespace and hasattr(parent, "__pydantic_fields__"):
-            pfield = parent.__pydantic_fields__[field_name]
-            if pfield.default is not PydanticUndefined:
-                namespace[field_name] = pfield.default
-            elif pfield.default_factory is not None:
-                namespace[field_name] = PydanticField(default_factory=pfield.default_factory)
+    for field_name, field_info in parent_field_infos.items():
+        namespace.setdefault(field_name, field_info)
 
     # Apply include first (allowlist of parent fields; child-declared fields always pass).
     if include is not None:
@@ -1638,6 +1682,10 @@ def _build_response_model(  # noqa: PLR0912, PLR0913, PLR0915  # subset-view bui
         namespace.pop(field_name, None)
 
     namespace["__annotations__"] = merged_annotations
+    for decorator_name, decorator in _inherited_decorators(
+        parent, set(merged_annotations), include_model_level=False
+    ).items():
+        namespace.setdefault(decorator_name, decorator)
 
     # Build on clean bases to avoid inheriting table machinery via MRO
     qualname = f"{namespace.get('__module__', '')}.{name}"
@@ -1745,14 +1793,11 @@ def _build_jti_child(  # noqa: PLR0912, PLR0913, PLR0915  # joined-table inherit
     parent_relationships: set[str] = set(getattr(parent, "__relationships__", {}))
     parent_non_column: set[str] = set(getattr(parent, "__non_column_fields__", ()))
 
-    parent_annotations: dict[str, Any] = {}
-    original_hints = get_type_hints(parent, include_extras=True) if hasattr(parent, "__pydantic_fields__") else {}
-    parent_column_fields: set[str] = set()
-    for field_name in parent.__pydantic_fields__ if hasattr(parent, "__pydantic_fields__") else ():
-        if field_name in original_hints:
-            parent_annotations[field_name] = original_hints[field_name]
-        if field_name not in parent_relationships and field_name not in parent_non_column:
-            parent_column_fields.add(field_name)
+    parent_column_fields = {
+        field_name
+        for field_name in parent.__pydantic_fields__
+        if field_name not in parent_relationships and field_name not in parent_non_column
+    }
 
     child_annotations = namespace.get("__annotations__", {})
 
@@ -1768,18 +1813,17 @@ def _build_jti_child(  # noqa: PLR0912, PLR0913, PLR0915  # joined-table inherit
             if sa_info is not None and not sa_info.column:
                 child_non_column_fields.add(field_name)
 
-    # --- Merge parent + child annotations ---
+    # --- Merge parent + child fields ---
+    inherited_names = [field_name for field_name in parent.__pydantic_fields__ if field_name not in child_annotations]
+    parent_annotations, parent_field_infos = _inherited_fields(parent, inherited_names)
     merged_annotations = {**parent_annotations, **child_annotations}
     namespace["__annotations__"] = merged_annotations
-
-    # Copy parent defaults for fields not overridden by child
-    for field_name in parent_annotations:
-        if field_name not in namespace and hasattr(parent, "__pydantic_fields__"):
-            pfield = parent.__pydantic_fields__[field_name]
-            if pfield.default is not PydanticUndefined:
-                namespace[field_name] = pfield.default
-            elif pfield.default_factory is not None:
-                namespace[field_name] = PydanticField(default_factory=pfield.default_factory)
+    for field_name, field_info in parent_field_infos.items():
+        namespace.setdefault(field_name, field_info)
+    for decorator_name, decorator in _inherited_decorators(
+        parent, set(merged_annotations), include_model_level=True
+    ).items():
+        namespace.setdefault(decorator_name, decorator)
 
     # --- Build child SA Table (child-specific columns + PK/FK only) ---
     # Resolve type hints for column-only fields (skip relationships and non-column to

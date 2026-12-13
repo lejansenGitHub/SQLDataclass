@@ -2,6 +2,20 @@
 
 All notable changes to SQLDataclass will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **Inheritance children keep the parent's field definitions and validators** —
+  single-table, joined-table and response-model children are rebuilt without
+  their parent in the MRO and used to receive only bare annotations and
+  defaults. They now get each inherited field's complete definition
+  (`Field(...)` settings such as `max_length` or `ge`, `Annotated` validators)
+  and the parent's `@field_validator`, `@model_validator`, `@field_serializer`
+  and `@model_serializer` methods. Response models keep field-level ones for
+  the fields they still have and leave out model-level ones, which may read
+  excluded fields.
+
 ## [0.4.1] - 2026-11-18
 
 ### Changed
