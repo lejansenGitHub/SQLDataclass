@@ -37,7 +37,7 @@ import builtins
 import re
 import sys
 import types
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from collections.abc import Set as AbstractSet
 from contextvars import ContextVar
 from copy import deepcopy
@@ -148,12 +148,13 @@ _DATACLASS_CONFIG = ConfigDict(
     ignored_types=(CyFunctionDetector,),
 )
 
-_STI_CHILD_CONFIG = ConfigDict(
+_STI_CONFIG = ConfigDict(
     allow_inf_nan=False,
     arbitrary_types_allowed=True,
     extra="ignore",
     ignored_types=(CyFunctionDetector,),
 )
+"""Config of single-table bases and children: the shared table has columns of every subtype, a row all of them."""
 
 _MAX_RELATIONSHIP_DEPTH = 5
 
@@ -1159,7 +1160,7 @@ def _hydrate_row(
         else:
             base_data[field_name] = _hydrate_many_to_one(row, columns, rel, targets_by_class)
 
-    return _fast_construct(cls, base_data)
+    return _fast_construct(_single_table_class(cls, base_data), base_data)
 
 
 # ---------------------------------------------------------------------------
@@ -1843,9 +1844,8 @@ def _build_sti_child(  # noqa: PLR0913, PLR0915  # single-table inheritance setu
 
         clean_bases = tuple(b for b in bases if not isinstance(b, SQLDataclassMeta)) or (object,)
         cls: Any = type.__new__(mcs, name, clean_bases, namespace)
-        # STI children use extra="ignore" since the shared table has columns from other subtypes
         dc_cls: Any = pydantic_dataclass(
-            cls, config=_STI_CHILD_CONFIG, slots=True, kw_only=True, frozen=_resolve_frozen(parent, frozen=frozen)
+            cls, config=_STI_CONFIG, slots=True, kw_only=True, frozen=_resolve_frozen(parent, frozen=frozen)
         )
     finally:
         _BUILDING.discard(qualname)
@@ -2256,7 +2256,8 @@ def _build_sqldataclass(  # noqa: PLR0913, PLR0915  # metaclass builder is inher
     cls: Any = type.__new__(mcs, name, bases, namespace, **kwargs)
 
     # Apply pydantic dataclass with slots for memory efficiency
-    dc_cls: Any = pydantic_dataclass(cls, config=_DATACLASS_CONFIG, slots=True, kw_only=True, frozen=frozen)
+    config = _STI_CONFIG if namespace.get("__discriminator__") is not None else _DATACLASS_CONFIG
+    dc_cls: Any = pydantic_dataclass(cls, config=config, slots=True, kw_only=True, frozen=frozen)
 
     # Attach SA table, relationships, non-column fields, and metadata
     dc_cls.__sqldataclass_is_table__ = table
@@ -2340,6 +2341,14 @@ def _polymorphic_load(conn: Connection, query: Any, cls: type[_T], *, stream: bo
             target_cls = cls if sti_position is None else sti_registry.get(row[sti_position], cls)
             results.append(builders[target_cls](row))
     return results
+
+
+def _single_table_class(cls: Any, row: Mapping[str, Any]) -> Any:
+    """The single-table subtype of *cls* that *row* is stored as; *cls* for its own or an unknown discriminator."""
+    registry = getattr(cls, "__sqldataclass_sti_registry__", None)
+    if registry is None:
+        return cls
+    return registry.get(row.get(cls.__sqldataclass_sti_column__), cls)
 
 
 def _apply_discriminator_filter(klass: Any, where: Any) -> Any:
@@ -2724,7 +2733,7 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
             if order_by is not None:
                 query = query.order_by(*order_by) if isinstance(order_by, list | tuple) else query.order_by(order_by)
             query = _apply_pagination(query)
-            results = _load_all(conn, query, klass, stream=stream)
+            results = _polymorphic_load(conn, query, klass, stream=stream)
         else:
             query = sa_select(klass.__table__)
             if where is not None:
@@ -2789,7 +2798,7 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
             flat_row = _fetch_one(conn, query)
             if flat_row is None:
                 return None
-            result = _fast_construct(klass, flat_row)
+            result = _fast_construct(_single_table_class(klass, flat_row), flat_row)
         else:
             query = sa_select(klass.__table__)
             if where is not None:
@@ -2797,7 +2806,7 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
             flat_row = _fetch_one(conn, query)
             if flat_row is None:
                 return None
-            return _fast_construct(klass, flat_row)
+            return _fast_construct(_single_table_class(klass, flat_row), flat_row)
 
         _populate_collections(klass, [result], conn, selected_relationships)
         _populate_scalar_chains([result], conn, relationships=selected_relationships)
