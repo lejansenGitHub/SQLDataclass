@@ -1039,6 +1039,58 @@ def user_repo(sa_conn):
 
 All fixtures share the same psycopg connection — same transaction — rollback cleans everything.
 
+## Not built in, but possible
+
+SQLDataclass has no unit of work, no identity map across queries, no lazy
+loading, no mapper events and no async API. That means these are not built in,
+not that you cannot have them. Its tables are plain SQLAlchemy Core `Table`s,
+so where one code path needs an ORM feature, map an ORM class onto the same
+table and use it there:
+
+```python
+from sqlalchemy.orm import DeclarativeBase, Session, relationship
+
+
+class OrmBase(DeclarativeBase):
+    pass
+
+
+class TeamRecord(OrmBase):
+    __table__ = Team.__table__
+    heroes = relationship("HeroRecord", back_populates="team")
+
+
+class HeroRecord(OrmBase):
+    __table__ = Hero.__table__
+    __mapper_args__ = {"version_id_col": Hero.__table__.c.version}
+    team = relationship("TeamRecord", back_populates="heroes")
+
+
+with engine.begin() as conn:
+    hero = Hero.load_one(conn, where=Hero.c.name == "Ada")  # SQLDataclass
+    session = Session(bind=conn)                             # ORM, same transaction
+    record = session.get(HeroRecord, hero.id)
+    record.secret_name = "Countess"                          # change tracking
+    session.flush()                                          # unit of work, version check
+```
+
+Both share the transaction and see each other's writes. The ORM class brings
+the unit of work, the identity map, lazy loading, cascades, optimistic locking
+(`version_id_col`) and mapper events for that code path, and ORM-based tools
+such as SQLAdmin accept it. One caveat: Python defaults of SQLDataclass fields
+are not column defaults, so the ORM class does not know them; set those values
+explicitly or declare a `server_default`.
+
+Other gaps need no ORM at all:
+
+| Need | How |
+|---|---|
+| Async endpoint | `await async_conn.run_sync(Hero.load_all)` on `create_async_engine(...)` (needs `greenlet`) |
+| Relationship filter | `Team.load_all(where=exists().where(Hero.c.team_id == Team.c.id, Hero.c.name == "Ada"))` |
+| Only some columns | `load_all(conn, select(Hero.c.id, Hero.c.name), HeroName)` into a smaller pydantic dataclass |
+| Optimistic locking | `Hero.update({..., "version": old + 1}, where=(Hero.c.id == hero.id) & (Hero.c.version == old))`, then check the count |
+| Statement events | SQLAlchemy engine events such as `before_cursor_execute` see every SQLDataclass statement |
+
 ## Design philosophy
 
 1. **One class, one definition** — no separate SQL schema and domain model
