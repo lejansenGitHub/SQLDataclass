@@ -575,7 +575,7 @@ class User(SQLDataclass, table=True):
 | `link_model` | `type` | Link table class for many-to-many |
 | `discriminator` | `str` | Column name for discriminated unions |
 | `order_by` | `str` | Column name to sort collection children by |
-| `foreign_key` | `str` | Name of an existing local FK column to bind this relationship to (suppresses the default `{name}_id` auto-injection). |
+| `foreign_key` | `str` | Many-to-one: name of an existing local FK column to bind this relationship to (suppresses the default `{name}_id` auto-injection). Collections: name of the column on the child or link model that references this model. |
 | `default` | `Any` | Default value (`None` for many-to-one, `[]` for collections) |
 
 ### Binding a relationship to a domain-named FK column
@@ -596,6 +596,32 @@ The `foreign_key` argument names the **local column on this model** (the one
 that declares `Field(foreign_key="target.col")`). This contrasts with
 `Field(foreign_key="<table>.<col>")`, which names the *target* of the FK
 constraint.
+
+On a collection, `foreign_key` names the column on the child (one-to-many) or
+link model (many-to-many) that references this model. It is required when that
+model has several FKs to this model; loading raises instead of guessing:
+
+```python
+class Match(SQLDataclass, table=True):
+    id: int = Field(primary_key=True)
+    home_club_id: int = Field(foreign_key="club.id")
+    away_club_id: int = Field(foreign_key="club.id")
+
+class Club(SQLDataclass, table=True):
+    id: int = Field(primary_key=True)
+    home_matches: list[Match] = Relationship(foreign_key="home_club_id")
+    away_matches: list[Match] = Relationship(foreign_key="away_club_id")
+
+class Friendship(SQLDataclass, table=True):
+    person_id: int = Field(primary_key=True, foreign_key="person.id")
+    friend_id: int = Field(primary_key=True, foreign_key="person.id")
+
+class Person(SQLDataclass, table=True):
+    id: int = Field(primary_key=True)
+    friends: list["Person"] = Relationship(link_model=Friendship, foreign_key="person_id")
+```
+
+For a link model, the other FK column leads to the target (`friend_id` above).
 
 ## Table arguments
 
