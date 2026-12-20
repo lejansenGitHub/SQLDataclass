@@ -92,7 +92,7 @@ Each cell compares the column's model type against SQLAlchemy ORM / tiangolo's S
 - **`slots=True` pydantic dataclasses** — no `__dict__`, minimal per-instance overhead
 - **Positional validation on load** — rows go to pydantic as argument tuples, no dict per row and no `__init__` wrapper; every validator still runs
 - **SQLAlchemy Core, not ORM** — no session, no identity map, no state tracking overhead
-- **PK-cached M2M deduplication** — same tag = same instance, matching ORM's identity map benefit
+- **PK-cached deduplication** — within one load, the same team or tag is the same instance, matching ORM's identity map benefit
 - **Two-query collections** — one-to-many loaded via `WHERE fk IN (...)`, not expensive JOINs
 - **Back-reference stitching** — `hero.team = parent` set directly, zero extra queries
 
@@ -305,6 +305,8 @@ class Hero(SQLDataclass, table=True):
 hero = Hero.load_one(where=Hero.c.name == "Spider-Man")
 print(hero.team.name)  # "Avengers"
 ```
+
+Within one `load_all` or `load_one` call, rows pointing at the same target share one object: all heroes of a team get the same `Team` instance.
 
 The FK column (`team_id`) is created automatically from the relationship declaration. If you need to control the column name or set the FK without loading the full object, declare it explicitly:
 
