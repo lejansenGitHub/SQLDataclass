@@ -38,6 +38,7 @@ import re
 import sys
 import types
 from collections.abc import Iterable, Iterator
+from collections.abc import Set as AbstractSet
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
@@ -873,6 +874,27 @@ def _find_fk_join_condition(
     return None
 
 
+def _selected_relationships(cls: Any, field_names: AbstractSet[str] | None) -> dict[str, _ResolvedRelationship]:
+    """The relationships of *cls* named in *field_names* (``None``: all).
+
+    Raises ``ValueError`` on a name that is no relationship, and when a relationship without a default is left out.
+    """
+    relationships: dict[str, _ResolvedRelationship] = getattr(cls, "__relationships__", {})
+    if field_names is None:
+        return relationships
+    unknown_names = field_names - relationships.keys()
+    if unknown_names:
+        msg = f"{cls.__name__} has no relationship {', '.join(repr(name) for name in sorted(unknown_names))}"
+        raise ValueError(msg)
+    fields = cls.__pydantic_fields__
+    required_skipped = [name for name in relationships if name not in field_names and fields[name].is_required()]
+    if required_skipped:
+        qualified_names = ", ".join(f"{cls.__name__}.{name}" for name in required_skipped)
+        msg = f"{qualified_names} has no default, so it cannot be skipped"
+        raise ValueError(msg)
+    return {name: relationship for name, relationship in relationships.items() if name in field_names}
+
+
 def _has_join_relationships(relationships: dict[str, _ResolvedRelationship]) -> bool:
     """Check if any relationships require JOINs (many-to-one, discriminated, or polymorphic-FK)."""
     return any(rel.kind in ("many_to_one", "discriminated", "polymorphic_fk") for rel in relationships.values())
@@ -910,8 +932,10 @@ def _build_jti_query(cls: Any, where: Any = None, order_by: Any = None) -> Any:
     return query
 
 
-def _build_joined_query(cls: Any, where: Any = None, order_by: Any = None) -> Any:  # noqa: PLR0912  # branches scale with relationship kinds
-    """Build a SELECT with labeled columns and JOINs for scalar relationships.
+def _build_joined_query(  # noqa: PLR0912  # branches scale with relationship kinds
+    cls: Any, relationships: dict[str, _ResolvedRelationship], where: Any = None, order_by: Any = None
+) -> Any:
+    """Build a SELECT with labeled columns and JOINs for the scalar ones of *relationships* (of *cls*).
 
     Collection relationships (one-to-many, many-to-many) are loaded via
     separate queries in ``_populate_collections``, not via JOINs. The first join
@@ -920,7 +944,6 @@ def _build_joined_query(cls: Any, where: Any = None, order_by: Any = None) -> An
     joined through a per-field alias.
     """
     base_table: Table = cls.__table__
-    relationships: dict[str, _ResolvedRelationship] = cls.__relationships__
 
     # Label base table columns with prefix to avoid name collisions
     labeled: list[Any] = [c.label(f"__base__{c.name}") for c in base_table.columns]
@@ -1117,13 +1140,13 @@ def _hydrate_row(
     row: Sequence[Any],
     columns: _PrefixedColumns,
     targets_by_class: dict[type, dict[Any, Any]],
+    relationships: dict[str, _ResolvedRelationship],
 ) -> Any:
-    """Hydrate a flat row (with labeled *columns*) into a nested model instance.
+    """Hydrate a flat row (with labeled *columns*) into a nested model instance with *relationships* set.
 
-    *targets_by_class* holds the many-to-one targets built so far in this load; new ones are added to it.
+    Fields of other relationships keep their defaults. *targets_by_class* holds the many-to-one targets
+    built so far in this load; new ones are added to it.
     """
-    relationships: dict[str, _ResolvedRelationship] = cls.__relationships__
-
     base_data = columns.extract(row, "__base__")
 
     for field_name, rel in relationships.items():
@@ -1286,10 +1309,11 @@ def _populate_collections(
     cls: Any,
     parents: list[Any],
     conn: Connection,
+    relationships: dict[str, _ResolvedRelationship],
     *,
     _depth: int = 0,
 ) -> None:
-    """Load one-to-many and many-to-many children and attach to parent instances.
+    """Load the one-to-many and many-to-many children of *relationships* (of *cls*) and attach to parent instances.
 
     Uses a two-query strategy: one query per collection relationship that loads
     ALL children for ALL parents at once (no N+1).
@@ -1300,7 +1324,6 @@ def _populate_collections(
     if _depth > _MAX_RELATIONSHIP_DEPTH:  # prevent infinite recursion on circular relationships
         return
 
-    relationships: dict[str, _ResolvedRelationship] = cls.__relationships__
     collection_rels = {k: v for k, v in relationships.items() if v.kind in ("one_to_many", "many_to_many")}
     if not collection_rels or not parents:
         return
@@ -1354,12 +1377,13 @@ def _populate_collections(
             child_rels = getattr(child_cls, "__relationships__", {})
             has_child_collections = any(r.kind == "one_to_many" for r in child_rels.values())
             if has_child_collections:
-                _populate_collections(child_cls, children, conn, _depth=_depth + 1)
+                _populate_collections(child_cls, children, conn, child_rels, _depth=_depth + 1)
 
 
-def _reload_scalar_relationships(objects: list[Any], cls: Any, conn: Connection) -> None:  # noqa: PLR0912  # many relationship variants require many branches
-    """For objects whose scalar (many-to-one) rels are None, load them via query."""
-    rels: dict[str, _ResolvedRelationship] = getattr(cls, "__relationships__", {})
+def _reload_scalar_relationships(  # noqa: PLR0912  # many relationship variants require many branches
+    objects: list[Any], cls: Any, rels: dict[str, _ResolvedRelationship], conn: Connection
+) -> None:
+    """For objects whose scalar (many-to-one) *rels* (of *cls*) are None, load them via query."""
     if not hasattr(cls, "__table__"):
         return
 
@@ -1406,10 +1430,17 @@ def _reload_scalar_relationships(objects: list[Any], cls: Any, conn: Connection)
                     object.__setattr__(obj, rel.field_name, targets_by_value[fk_val])
 
 
-def _populate_scalar_chains(objects: list[Any], conn: Connection, *, _depth: int = 0) -> None:
+def _populate_scalar_chains(
+    objects: list[Any],
+    conn: Connection,
+    *,
+    relationships: dict[str, _ResolvedRelationship] | None = None,
+    _depth: int = 0,
+) -> None:
     """Populate unfilled scalar (many-to-one) relationship chains.
 
-    Only handles many-to-one chains (Hero → team → league). Does NOT trigger
+    Follows *relationships* on *objects* (``None``: every relationship of each object's class), and every
+    relationship further down. Only handles many-to-one chains (Hero → team → league). Does NOT trigger
     collection (one-to-many, many-to-many) loading on nested objects — that
     would be an expensive N+1 pattern for unrelated relationships. A target
     shared by several objects goes down the chain once.
@@ -1422,7 +1453,9 @@ def _populate_scalar_chains(objects: list[Any], conn: Connection, *, _depth: int
         by_type.setdefault(type(obj), []).append(obj)
 
     for cls, instances in by_type.items():
-        rels: dict[str, _ResolvedRelationship] = getattr(cls, "__relationships__", {})
+        rels: dict[str, _ResolvedRelationship] = (
+            getattr(cls, "__relationships__", {}) if relationships is None else relationships
+        )
         for rel in rels.values():
             if rel.kind != "many_to_one":
                 continue
@@ -1436,7 +1469,7 @@ def _populate_scalar_chains(objects: list[Any], conn: Connection, *, _depth: int
             needs_load = any(v is None for v in nested_values)
 
             if needs_load:
-                _reload_scalar_relationships(instances, cls, conn)
+                _reload_scalar_relationships(instances, cls, rels, conn)
                 nested_values = [getattr(inst, fname, None) for inst in instances]
 
             nested = list({id(value): value for value in nested_values if value is not None}.values())
@@ -2633,6 +2666,7 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
         offset: int | None = None,
         apply_default_where: bool = True,
         stream: bool = False,
+        relationships: AbstractSet[str] | None = None,
     ) -> list[Any]:
         """Load all matching rows as instances of this class.
 
@@ -2640,7 +2674,9 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
         If the class declares ``__default_where__``, it is AND-combined with
         any caller-supplied ``where``. Set ``apply_default_where=False`` to skip.
         ``stream=True`` reads the main query through a server-side cursor on PostgreSQL.
+        *relationships* names the relationship fields to load (``None``: all); the others keep their defaults.
         """
+        selected_relationships = _selected_relationships(klass, relationships)
         where = _apply_discriminator_filter(klass, where)
         where = _apply_default_where(klass, where, apply_default_where)
         if conn is None:
@@ -2655,6 +2691,7 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
                     offset=offset,
                     apply_default_where=False,
                     stream=stream,
+                    relationships=relationships,
                 )
 
         def _apply_pagination(q: Any) -> Any:
@@ -2671,11 +2708,15 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
             query = _apply_pagination(_build_jti_query(klass, where=where, order_by=order_by))
             results = _load_all(conn, query, klass, stream=stream)
         elif _has_join_relationships(rels):
-            query = _apply_pagination(_build_joined_query(klass, where=where, order_by=order_by))
+            query = _apply_pagination(
+                _build_joined_query(klass, selected_relationships, where=where, order_by=order_by)
+            )
             with _execute_load(conn, query, stream=stream) as result:
                 columns = _PrefixedColumns(result.keys())
                 targets_by_class: dict[type, dict[Any, Any]] = {}
-                results = [_hydrate_row(klass, row, columns, targets_by_class) for row in result]
+                results = [
+                    _hydrate_row(klass, row, columns, targets_by_class, selected_relationships) for row in result
+                ]
         elif rels:
             query = sa_select(klass.__table__)
             if where is not None:
@@ -2693,8 +2734,8 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
             query = _apply_pagination(query)
             return _polymorphic_load(conn, query, klass, stream=stream)
 
-        _populate_collections(klass, results, conn)
-        _populate_scalar_chains(results, conn, _depth=0)
+        _populate_collections(klass, results, conn, selected_relationships)
+        _populate_scalar_chains(results, conn, relationships=selected_relationships)
         return results
 
     def _model_load_one(  # noqa: PLR0911  # JTI + default-where add return paths
@@ -2702,12 +2743,16 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
         conn: Connection | None = None,
         where: Any = None,
         apply_default_where: bool = True,  # noqa: FBT001, FBT002  # opt-out switch for __default_where__
+        *,
+        relationships: AbstractSet[str] | None = None,
     ) -> Any | None:
         """Load a single row, or ``None`` if not found.
 
         Applies ``__default_where__`` if declared. Pass
         ``apply_default_where=False`` to skip.
+        *relationships* names the relationship fields to load (``None``: all); the others keep their defaults.
         """
+        selected_relationships = _selected_relationships(klass, relationships)
         where = _apply_discriminator_filter(klass, where)
         where = _apply_default_where(klass, where, apply_default_where)
         if conn is None:
@@ -2717,6 +2762,7 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
                     auto_conn,
                     where=where,
                     apply_default_where=False,
+                    relationships=relationships,
                 )
 
         is_jti = getattr(klass, "__sqldataclass_is_jti_child__", False)
@@ -2729,13 +2775,13 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
                 return None
             result = _fast_construct(klass, flat_row)
         elif _has_join_relationships(rels):
-            query = _build_joined_query(klass, where=where)
+            query = _build_joined_query(klass, selected_relationships, where=where)
             joined_result = conn.execute(query)
             columns = _PrefixedColumns(joined_result.keys())
             row = joined_result.one_or_none()
             if row is None:
                 return None
-            result = _hydrate_row(klass, row, columns, {})
+            result = _hydrate_row(klass, row, columns, {}, selected_relationships)
         elif rels:
             query = sa_select(klass.__table__)
             if where is not None:
@@ -2753,8 +2799,8 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
                 return None
             return _fast_construct(klass, flat_row)
 
-        _populate_collections(klass, [result], conn)
-        _populate_scalar_chains([result], conn, _depth=0)
+        _populate_collections(klass, [result], conn, selected_relationships)
+        _populate_scalar_chains([result], conn, relationships=selected_relationships)
         return result
 
     def _model_insert_many(
@@ -3205,10 +3251,17 @@ class SQLDataclass(metaclass=SQLDataclassMeta):
             offset: int | None = None,
             *,
             stream: bool = False,
+            relationships: AbstractSet[str] | None = None,
         ) -> list[Self]: ...
 
         @classmethod
-        def load_one(cls, conn: Connection | None = None, where: Any = None) -> Self | None: ...
+        def load_one(
+            cls,
+            conn: Connection | None = None,
+            where: Any = None,
+            *,
+            relationships: AbstractSet[str] | None = None,
+        ) -> Self | None: ...
 
         @classmethod
         def insert_many(

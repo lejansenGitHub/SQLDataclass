@@ -173,6 +173,11 @@ heroes = Hero.load_all(where=Hero.c.age > 25, order_by=Hero.c.name)
 
 # Pagination
 page = Hero.load_all(order_by=Hero.c.name, limit=20, offset=40)  # rows 41-60
+
+# Only the named relationships (default: all); skipped ones keep their default and cost no join or query
+heroes = Hero.load_all(relationships={"team"})  # the team still loads its own relationships
+heroes = Hero.load_all(relationships=set())     # only the hero rows; team_id still loads
+hero = Hero.load_one(where=Hero.c.id == 1, relationships=set())  # load_one takes it too
 ```
 
 ### Explicit connections (when you need transaction control)
@@ -874,8 +879,8 @@ All methods accept an optional `conn` parameter. If omitted, a connection is aut
 |---|---|---|
 | `SQLDataclass.bind(engine)` | classmethod | Bind engine — makes `conn` optional everywhere |
 | `Model.select()` | classmethod | Build a `SELECT` query |
-| `Model.load_all(conn=, where=, order_by=, limit=, offset=)` | classmethod | Load matching rows with relationships, pagination |
-| `Model.load_one(conn=, where=)` | classmethod | Load one row or `None` |
+| `Model.load_all(conn=, where=, order_by=, limit=, offset=, relationships=)` | classmethod | Load matching rows with relationships (all, or the named ones), pagination |
+| `Model.load_one(conn=, where=, relationships=)` | classmethod | Load one row or `None` |
 | `Model.insert_many(conn=, objects=, returning=False)` | classmethod | Bulk insert (batched for JTI); `returning=True` sets generated keys and server defaults on the objects, at about 2.5x the insert time on PostgreSQL |
 | `Model.update(values, conn=, where=)` | classmethod | Update matching rows, returns count |
 | `Model.delete(conn=, where=)` | classmethod | Delete matching rows, returns count |
