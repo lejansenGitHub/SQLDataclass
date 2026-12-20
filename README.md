@@ -353,6 +353,8 @@ hero2 = Hero(name="Thor", team=avengers)
 hero2.insert()  # same — avengers is not inserted again
 ```
 
+`insert_many` cascades the same way: new targets go in one bulk insert per class, then every object's foreign key is set.
+
 Cascading insert works recursively for nested relationships and has zero ongoing memory cost — it's a one-shot tree walk at insert time, not a session or identity map.
 
 ### One-to-many
