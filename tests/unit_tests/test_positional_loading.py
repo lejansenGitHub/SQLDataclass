@@ -14,11 +14,12 @@ from dataclasses import field as dataclass_field
 import pytest
 from pydantic import BaseModel, ValidationError, field_validator, model_validator
 from pydantic.dataclasses import dataclass as pydantic_dataclass
+from pydantic_core import ArgsKwargs
 from sqlalchemy import create_engine, insert, select
 from sqlalchemy.engine import Connection
 
 from sqldataclass import Field, SQLDataclass
-from sqldataclass.query import _dataclass_schema, _positional_plan, load_all, row_builder
+from sqldataclass.query import _dataclass_schema, _positional_plan, _positional_validator, load_all, row_builder
 
 
 class PlHero(SQLDataclass, table=True):
@@ -203,6 +204,27 @@ def test_self_referencing_dataclass_loads_positionally() -> None:
     assert PlNode.__pydantic_core_schema__["schema"]["type"] == "definition-ref"
     assert _plan(PlNode, ("id",)) == ((0,), ())
     assert nodes == [PlNode(id=1), PlNode(id=2), PlNode(id=3)]
+
+
+@pytest.mark.parametrize(
+    ("cls", "arguments", "expected"),
+    [
+        (PlHero, (1, 36, " ada ", "a"), PlHero(id=1, name="ada", age=36, secret_name="a")),
+        (PlNode, (1, [{"id": 2}]), PlNode(id=1, children=[PlNode(id=2)])),
+    ],
+    ids=["flat", "self_referencing"],
+)
+def test_positional_validator_accepts_a_row_tuple(cls: type, arguments: tuple[object, ...], expected: object) -> None:
+    """The load-only validator itself must take positional values (in schema field order).
+
+    ``load_all`` falls back to dict validation when it raises, which builds the same
+    objects, so only this check shows that the positional path is really taken.
+    """
+    # --- Act ---
+    loaded = _positional_validator(cls).validate_python(ArgsKwargs(arguments))
+
+    # --- Assert ---
+    assert loaded == expected
 
 
 def test_basemodel_loads_through_dict_validation() -> None:

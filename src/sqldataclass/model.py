@@ -2084,7 +2084,8 @@ def _polymorphic_load(conn: Connection, query: Any, cls: type[_T]) -> list[_T]:
     result = conn.execute(query)
     keys = tuple(result.keys())
     sti_position = keys.index(sti_column) if sti_column in keys else None
-    builders = {target_cls: _row_builder(target_cls, keys) for target_cls in {cls, *sti_registry.values()}}
+    target_classes: set[type] = {cls, *sti_registry.values()}
+    builders = {target_cls: _row_builder(target_cls, keys) for target_cls in target_classes}
     results: list[_T] = []
     for row in result:
         target_cls = cls if sti_position is None else sti_registry.get(row[sti_position], cls)
