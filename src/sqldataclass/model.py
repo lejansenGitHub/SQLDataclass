@@ -34,6 +34,7 @@ Discriminated unions::
 from __future__ import annotations
 
 import re
+import sys
 import types
 from collections.abc import Iterable, Iterator
 from contextvars import ContextVar
@@ -50,6 +51,7 @@ from typing import (
     Annotated,
     Any,
     ClassVar,
+    ForwardRef,
     Literal,
     Self,
     Sequence,
@@ -761,6 +763,20 @@ class _ResolvedRelationship:
     join_type: JoinType = JoinType.OUTER
 
 
+def _forward_ref_name(target_type: Any) -> Any:
+    """Return a forward-referenced target (``ForwardRef("Team")``, ``"Team | None"``) as its class name.
+
+    That name is the form ``_resolve_forward_ref`` looks up later. Other targets pass through.
+    """
+    if isinstance(target_type, ForwardRef):
+        target_type = target_type.__forward_arg__
+    if isinstance(target_type, str):
+        names = [name.strip() for name in target_type.split("|") if name.strip() != "None"]
+        if len(names) == 1:
+            return names[0]
+    return target_type
+
+
 def _resolve_relationships(
     cls: Any,
     annotations: dict[str, Any],
@@ -809,7 +825,7 @@ def _resolve_relationships(
 
         rels[field_name] = _ResolvedRelationship(
             field_name=field_name,
-            target_types=target_types,
+            target_types=[_forward_ref_name(target_type) for target_type in target_types],
             discriminator=rel_info.discriminator,
             is_optional=is_optional or kind in ("many_to_one", "polymorphic_fk"),
             kind=kind,
@@ -822,17 +838,17 @@ def _resolve_relationships(
     return rels
 
 
-def _find_fk_join_condition(source_table: Table, target_table: Table) -> Any | None:
-    """Find the join condition from FKs on source that reference target."""
+def _find_fk_join_condition(source_table: Table, target_table: Table, target_from: Any) -> Any | None:
+    """Find the join condition from FKs on source that reference target, on ``target_from`` (the table or its alias)."""
     for col in source_table.columns:
         for fk in col.foreign_keys:
             if fk.column.table is target_table:
-                return col == fk.column
+                return col == target_from.c[fk.column.name]
     # Also check reverse: target FK → source
     for col in target_table.columns:
         for fk in col.foreign_keys:
             if fk.column.table is source_table:
-                return col == fk.column
+                return target_from.c[col.name] == fk.column
     return None
 
 
@@ -877,7 +893,10 @@ def _build_joined_query(cls: Any, where: Any = None, order_by: Any = None) -> An
     """Build a SELECT with labeled columns and JOINs for scalar relationships.
 
     Collection relationships (one-to-many, many-to-many) are loaded via
-    separate queries in ``_populate_collections``, not via JOINs.
+    separate queries in ``_populate_collections``, not via JOINs. The first join
+    of a table stays unaliased, so ``where=Team.c.name == ...`` filters it; a
+    table already in the FROM (self-reference, second relationship to it) is
+    joined through a per-field alias.
     """
     base_table: Table = cls.__table__
     relationships: dict[str, _ResolvedRelationship] = cls.__relationships__
@@ -888,6 +907,7 @@ def _build_joined_query(cls: Any, where: Any = None, order_by: Any = None) -> An
     # Build join chain — only for scalar relationships (many-to-one, discriminated,
     # polymorphic-FK).
     base_from: Any = base_table
+    joined_tables: set[Table] = {base_table}
     for field_name, rel in relationships.items():
         if rel.kind in ("one_to_many", "many_to_many"):
             continue  # loaded separately
@@ -915,19 +935,26 @@ def _build_joined_query(cls: Any, where: Any = None, order_by: Any = None) -> An
                     local_col == target_alias.c[pk_name],
                 )
             continue
+        _ensure_resolved(rel)
         for target_type in rel.target_types:
             if not hasattr(target_type, "__table__"):
                 continue
             target_table = target_type.__table__
+            target_from = (
+                target_table.alias(f"{field_name}__{target_table.name}")
+                if target_table in joined_tables
+                else target_table
+            )
+            joined_tables.add(target_table)
             prefix = f"__{field_name}__{target_table.name}__"
-            labeled.extend(c.label(f"{prefix}{c.name}") for c in target_table.columns)
+            labeled.extend(c.label(f"{prefix}{c.name}") for c in target_from.columns)
 
-            join_cond = _find_fk_join_condition(base_table, target_table)
+            join_cond = _find_fk_join_condition(base_table, target_table, target_from)
             if join_cond is not None:
                 if rel.join_type is JoinType.INNER:
-                    base_from = base_from.join(target_table, join_cond)
+                    base_from = base_from.join(target_from, join_cond)
                 else:
-                    base_from = base_from.outerjoin(target_table, join_cond)
+                    base_from = base_from.outerjoin(target_from, join_cond)
 
     query = sa_select(*labeled).select_from(base_from)
 
@@ -1393,6 +1420,23 @@ def _load_many_to_many(  # noqa: PLR0913  # relationship loading needs all conte
 _BUILDING: set[str] = set()
 
 
+def _class_body_annotations(namespace: dict[str, Any]) -> dict[str, Any]:
+    """Return the annotations of a class body before the class exists.
+
+    CPython 3.14 (PEP 649) puts a lazy annotate function into the namespace instead of ``__annotations__``.
+    ``Format.FORWARDREF`` evaluates it like an eager class body but keeps undefined names as forward references.
+    The metaclass stores the result as ``__annotations__``, which the builders read, merge and extend.
+    """
+    annotations: dict[str, Any] = namespace.get("__annotations__", {})
+    if sys.version_info >= (3, 14) and "__annotations__" not in namespace:
+        import annotationlib
+
+        annotate = annotationlib.get_annotate_from_class_namespace(namespace)
+        if annotate is not None:
+            annotations = annotationlib.call_annotate_function(annotate, annotationlib.Format.FORWARDREF)
+    return annotations
+
+
 @dataclass_transform(kw_only_default=True, field_specifiers=(Field, Relationship))
 class SQLDataclassMeta(type):
     """Metaclass that transforms a class into a pydantic dataclass with an optional SA table."""
@@ -1419,6 +1463,8 @@ class SQLDataclassMeta(type):
             if getattr(base, "__sqlmodel_is_basemodel__", False):
                 msg = f"{name} cannot inherit from both SQLDataclass and SQLModel. Use composition instead."
                 raise TypeError(msg)
+
+        namespace["__annotations__"] = _class_body_annotations(namespace)
 
         # Single-table inheritance: auto-detect if parent has __discriminator__
         sti_parent = _find_sti_parent(bases)
@@ -2789,9 +2835,9 @@ class SQLDataclass(metaclass=SQLDataclassMeta):
         return result
 
     def clone(self, *, deep: bool = False) -> Self:
-        """Create a copy of this instance via dump + reload."""
+        """Create a copy of this instance via dump + reload (the load path, so ``init=False`` values are kept)."""
         data = TypeAdapter(type(self)).dump_python(self, by_alias=True)
-        new = type(self)(**data)
+        new: Self = _fast_construct(type(self), data)
         return deepcopy(new) if deep else new
 
     @staticmethod
