@@ -6,6 +6,17 @@ All notable changes to SQLDataclass will be documented in this file.
 
 ### Fixed
 
+- **A single-table base loads next to its subtypes' columns, each row as
+  its subtype**: once a subtype added a column, `Vehicle.load_all()` raised
+  `ValidationError` on every row stored as a plain `Vehicle`, and a base
+  with relationships or `Vehicle.load_one()` raised on every row (or, for
+  a subtype without columns of its own, built its rows as `Vehicle`). The
+  base now ignores fields it does not declare, like its subtypes (also in
+  the constructor: `Vehicle(doors=4)` drops `doors`), and
+  every load path builds each row as the subtype its discriminator names.
+  Relationships declared only on a subtype keep their defaults when
+  loading through the base.
+
 - **Two many-to-one relationships to the same table load their own
   targets**: both loaded through the first foreign key to that table, so
   `team` and `former_team = Relationship(foreign_key="former_team_id")`
