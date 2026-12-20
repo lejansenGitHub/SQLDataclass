@@ -6,6 +6,14 @@ All notable changes to SQLDataclass will be documented in this file.
 
 ### Fixed
 
+- **Two many-to-one relationships to the same table load their own
+  targets**: both loaded through the first foreign key to that table, so
+  `team` and `former_team = Relationship(foreign_key="former_team_id")`
+  returned the same team. Each now loads through the column named by
+  `foreign_key=`, else its `{name}_id` column, else the only foreign key to
+  the target; when several remain, loading raises `TypeError` instead of
+  guessing.
+
 - **`insert_many()` keeps many-to-one relationships** — it ignored them, so
   `Hero.insert_many(objects=[Hero(name="Thor", team=avengers)])` stored the
   hero without `team_id`, even when the team was already stored. It now

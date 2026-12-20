@@ -873,12 +873,13 @@ def _resolve_relationships(
     return rels
 
 
-def _find_fk_join_condition(source_table: Table, target_table: Table, target_from: Any) -> Any | None:
-    """Find the join condition from FKs on source that reference target, on ``target_from`` (the table or its alias)."""
-    for col in source_table.columns:
-        for fk in col.foreign_keys:
-            if fk.column.table is target_table:
-                return col == target_from.c[fk.column.name]
+def _find_fk_join_condition(
+    source_table: Table, target_table: Table, target_from: Any, relationship: _ResolvedRelationship
+) -> Any | None:
+    """Find the join condition of *relationship* from source to target, on ``target_from`` (the table or its alias)."""
+    foreign_key = _scalar_relationship_foreign_key(source_table, target_table, relationship)
+    if foreign_key is not None:
+        return foreign_key.parent == target_from.c[foreign_key.column.name]
     # Also check reverse: target FK → source
     for col in target_table.columns:
         for fk in col.foreign_keys:
@@ -984,7 +985,7 @@ def _build_joined_query(cls: Any, where: Any = None, order_by: Any = None) -> An
             prefix = f"__{field_name}__{target_table.name}__"
             labeled.extend(c.label(f"{prefix}{c.name}") for c in target_from.columns)
 
-            join_cond = _find_fk_join_condition(base_table, target_table, target_from)
+            join_cond = _find_fk_join_condition(base_table, target_table, target_from, rel)
             if join_cond is not None:
                 if rel.join_type is JoinType.INNER:
                     base_from = base_from.join(target_from, join_cond)
@@ -1160,11 +1161,30 @@ def _foreign_key_to(
         column_names = ", ".join(foreign_key.parent.name for foreign_key in candidates)
         msg = (
             f"Relationship {field_name!r} cannot choose between the foreign keys {column_names} "
-            f"of {table.name} to {referenced_table.name}; name the column that references this "
-            "model with Relationship(foreign_key=...)"
+            f"of {table.name} to {referenced_table.name}; name the column to use with "
+            "Relationship(foreign_key=...)"
         )
         raise TypeError(msg)
     return candidates[0] if candidates else None
+
+
+def _scalar_relationship_foreign_key(
+    table: Table, target_table: Table, relationship: _ResolvedRelationship
+) -> ForeignKey | None:
+    """Return the FK on *table* that the scalar *relationship* loads through.
+
+    That is the column named by ``Relationship(foreign_key=...)``, else the ``{field}_id`` column when it
+    references *target_table*, else the only FK to *target_table*.
+    """
+    column_name = relationship.foreign_key
+    implicit_column = table.columns.get(f"{relationship.field_name}_id")
+    if (
+        column_name is None
+        and implicit_column is not None
+        and any(foreign_key.column.table is target_table for foreign_key in implicit_column.foreign_keys)
+    ):
+        column_name = implicit_column.name
+    return _foreign_key_to(table, target_table, relationship.field_name, column_name=column_name)
 
 
 def _parents_by_value(parents: list[Any], column_name: str) -> dict[Any, list[Any]]:
@@ -1335,18 +1355,11 @@ def _reload_scalar_relationships(objects: list[Any], cls: Any, conn: Connection)
         if not hasattr(target_type, "__table__"):
             continue
 
-        # Find FK column name on cls that references target, and the target column it references
-        fk_field: str | None = None
-        for col in cls.__table__.columns:
-            for fk in col.foreign_keys:
-                if fk.column.table is target_type.__table__:
-                    fk_field = col.name
-                    referenced_column = fk.column
-                    break
-            if fk_field:
-                break
-        if fk_field is None:
+        foreign_key = _scalar_relationship_foreign_key(cls.__table__, target_type.__table__, rel)
+        if foreign_key is None:
             continue
+        fk_field = foreign_key.parent.name
+        referenced_column = foreign_key.column
 
         # Collect FK values for objects where this relationship is None
         fk_values: set[Any] = set()
