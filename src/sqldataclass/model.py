@@ -2093,7 +2093,9 @@ def _build_jti_child(  # noqa: PLR0912, PLR0913, PLR0915  # joined-table inherit
             except Exception:
                 pass
     dc_cls.__fk_map__ = fk_map
-    dc_cls.__table_col_names__ = frozenset(c.name for c in child_table.columns)
+    dc_cls.__table_col_names__ = frozenset(
+        column.name for table in (*ancestor_tables, child_table) for column in table.columns
+    )
 
     _attach_convenience_methods(dc_cls)
     _MODEL_REGISTRY[child_table.fullname] = dc_cls

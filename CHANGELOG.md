@@ -6,6 +6,10 @@ All notable changes to SQLDataclass will be documented in this file.
 
 ### Fixed
 
+- **`to_dict()` of a joined-table child keeps list and dict values of
+  parent columns** — ARRAY and JSON columns declared on a parent table were
+  dropped, because the child knew only its own table's columns.
+
 - **Positional loading works on pydantic 2.13 and newer** (pydantic-core
   2.42+) — the load-only validator was replaced by the class's own
   keyword-only one, so every row raised, was validated again from a dict,
