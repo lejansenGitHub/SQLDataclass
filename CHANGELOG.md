@@ -171,6 +171,16 @@ All notable changes to SQLDataclass will be documented in this file.
   cursors only in a transaction, so `stream=True` on an autocommit
   connection raises. Other databases keep the client-side cursor.
 
+### Changed
+
+- **Faster loading through many-to-one relationships.** `load_all` and
+  `load_one` built a dict per joined row and scanned all its labels once for
+  the base columns and once per relationship. The labels are the same for
+  every row, so their grouping by prefix is now resolved once per query and
+  each nested dict is built straight from the row tuple. PostgreSQL, 100k
+  heroes with a team, 20 columns each: `load_all` 862 → 637 ms (100 teams)
+  and 925 → 691 ms (a team per hero); retained and peak memory unchanged.
+
 ## [0.4.3] - 2026-11-20
 
 ### Changed
