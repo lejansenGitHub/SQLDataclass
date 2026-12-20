@@ -772,6 +772,8 @@ class _ResolvedRelationship:
     discriminator: str | None
     is_optional: bool
     kind: str  # "many_to_one", "one_to_many", "many_to_many", "discriminated", "polymorphic_fk"
+    # Table of the declaring model (a joined-table child inherits its parent's): holds or is referenced by the FK.
+    source_table: Table
     back_populates: str | None = None
     link_model: Any = None
     order_by: str | None = None
@@ -802,8 +804,10 @@ def _resolve_relationships(
     cls: Any,
     annotations: dict[str, Any],
     namespace: dict[str, Any],
+    *,
+    source_table: Table,
 ) -> dict[str, _ResolvedRelationship]:
-    """Build resolved relationship info from annotations and field defaults."""
+    """Build resolved relationship info from annotations and field defaults; *source_table* is the model's table."""
     rels: dict[str, _ResolvedRelationship] = {}
     for field_name, type_hint in annotations.items():
         default_val = namespace.get(field_name)
@@ -850,6 +854,7 @@ def _resolve_relationships(
             discriminator=rel_info.discriminator,
             is_optional=is_optional or kind in ("many_to_one", "polymorphic_fk"),
             kind=kind,
+            source_table=source_table,
             back_populates=rel_info.back_populates,
             link_model=rel_info.link_model,
             order_by=rel_info.order_by,
@@ -1307,14 +1312,13 @@ def _type_hints_keeping_forward_refs(temp_cls: type) -> dict[str, Any]:
 
 
 def _populate_collections(
-    cls: Any,
     parents: list[Any],
     conn: Connection,
     relationships: dict[str, _ResolvedRelationship],
     *,
     _depth: int = 0,
 ) -> None:
-    """Load the one-to-many and many-to-many children of *relationships* (of *cls*) and attach to parent instances.
+    """Load the one-to-many and many-to-many children of *relationships* and attach to parent instances.
 
     Uses a two-query strategy: one query per collection relationship that loads
     ALL children for ALL parents at once (no N+1).
@@ -1329,7 +1333,6 @@ def _populate_collections(
     if not collection_rels or not parents:
         return
 
-    parent_table: Table = cls.__table__
     all_loaded_children: list[Any] = []
 
     for field_name, rel in collection_rels.items():
@@ -1343,7 +1346,7 @@ def _populate_collections(
                 conn,
                 field_name,
                 child_type=child_type,
-                parent_table=parent_table,
+                parent_table=rel.source_table,
                 parents=parents,
                 foreign_key=rel.foreign_key,
                 order_by=rel.order_by,
@@ -1355,7 +1358,7 @@ def _populate_collections(
                 field_name,
                 target_type=child_type,
                 link_model=rel.link_model,
-                parent_table=parent_table,
+                parent_table=rel.source_table,
                 parents=parents,
                 foreign_key=rel.foreign_key,
                 order_by=rel.order_by,
@@ -1378,16 +1381,11 @@ def _populate_collections(
             child_rels = getattr(child_cls, "__relationships__", {})
             has_child_collections = any(r.kind == "one_to_many" for r in child_rels.values())
             if has_child_collections:
-                _populate_collections(child_cls, children, conn, child_rels, _depth=_depth + 1)
+                _populate_collections(children, conn, child_rels, _depth=_depth + 1)
 
 
-def _reload_scalar_relationships(  # noqa: PLR0912  # many relationship variants require many branches
-    objects: list[Any], cls: Any, rels: dict[str, _ResolvedRelationship], conn: Connection
-) -> None:
-    """For objects whose scalar (many-to-one) *rels* (of *cls*) are None, load them via query."""
-    if not hasattr(cls, "__table__"):
-        return
-
+def _reload_scalar_relationships(objects: list[Any], rels: dict[str, _ResolvedRelationship], conn: Connection) -> None:
+    """For objects whose scalar (many-to-one) *rels* are None, load them via query."""
     for rel in rels.values():
         if rel.kind != "many_to_one":
             continue
@@ -1396,7 +1394,7 @@ def _reload_scalar_relationships(  # noqa: PLR0912  # many relationship variants
         if not hasattr(target_type, "__table__"):
             continue
 
-        foreign_key = _scalar_relationship_foreign_key(cls.__table__, target_type.__table__, rel)
+        foreign_key = _scalar_relationship_foreign_key(rel.source_table, target_type.__table__, rel)
         if foreign_key is None:
             continue
         fk_field = foreign_key.parent.name
@@ -1470,7 +1468,7 @@ def _populate_scalar_chains(
             needs_load = any(v is None for v in nested_values)
 
             if needs_load:
-                _reload_scalar_relationships(instances, cls, rels, conn)
+                _reload_scalar_relationships(instances, rels, conn)
                 nested_values = [getattr(inst, fname, None) for inst in instances]
 
             nested = list({id(value): value for value in nested_values if value is not None}.values())
@@ -1819,7 +1817,7 @@ def _build_sti_child(  # noqa: PLR0913, PLR0915  # single-table inheritance setu
         # Force nullable since not all subtypes have this column
         column.nullable = True
         parent_table.append_column(column)
-    child_relationships = _resolve_relationships(temp_for_hints, resolved, namespace)
+    child_relationships = _resolve_relationships(temp_for_hints, resolved, namespace, source_table=parent_table)
 
     # Build pydantic dataclass: merge parent + child fields
     qualname = f"{namespace.get('__module__', '')}.{name}"
@@ -2149,7 +2147,7 @@ def _build_jti_child(  # noqa: PLR0912, PLR0913, PLR0915  # joined-table inherit
     if child_relationship_fields:
         temp_merged = type.__new__(type, name, (object,), {**namespace, "__annotations__": merged_annotations})
         merged_resolved = _type_hints_keeping_forward_refs(temp_merged)
-        resolved_rels = _resolve_relationships(temp_merged, merged_resolved, namespace)
+        resolved_rels = _resolve_relationships(temp_merged, merged_resolved, namespace, source_table=child_table)
 
     # --- Build pydantic dataclass ---
     clean_bases = tuple(b for b in bases if not isinstance(b, SQLDataclassMeta)) or (object,)
@@ -2167,7 +2165,7 @@ def _build_jti_child(  # noqa: PLR0912, PLR0913, PLR0915  # joined-table inherit
     dc_cls.__jti_parent_table__ = parent.__table__
     dc_cls.__jti_ancestor_tables__ = ancestor_tables
     dc_cls.__jti_parent_fields__ = frozenset(parent_column_fields)
-    dc_cls.__relationships__ = resolved_rels
+    dc_cls.__relationships__ = {**getattr(parent, "__relationships__", {}), **resolved_rels}
     dc_cls.__non_column_fields__ = frozenset(child_non_column_fields | parent_non_column)
     dc_cls.metadata = target_metadata
     dc_cls.c = _MergedColumns(child_table, ancestor_tables)
@@ -2231,7 +2229,7 @@ def _build_sqldataclass(  # noqa: PLR0913, PLR0915  # metaclass builder is inher
         )
 
         # Resolve relationships (needs resolved type hints)
-        resolved_rels = _resolve_relationships(temp_for_hints, resolved, namespace)
+        resolved_rels = _resolve_relationships(temp_for_hints, resolved, namespace, source_table=sa_table)
 
     # Resolve the migration contextvar for versioned models. The class may
     # override SQLDataclass's built-in by declaring ``__migration_contextvar__`` at
@@ -2406,7 +2404,7 @@ def _insert_relationships_of_type(object_type: Any, objects: Sequence[Any], conn
     """Run ``_insert_relationships`` for *objects*, all of *object_type*, finding each foreign key once."""
     for rel in getattr(object_type, "__relationships__", {}).values():
         if rel.kind == "many_to_one":
-            _insert_many_to_one_relationship(object_type, objects, rel, conn)
+            _insert_many_to_one_relationship(objects, rel, conn)
         elif rel.kind == "polymorphic_fk":
             for instance in objects:
                 _insert_polymorphic_fk_relationship(instance, rel, conn)
@@ -2449,15 +2447,13 @@ def _insert_many_relationships(klass: Any, objects: Sequence[Any], conn: Connect
         _insert_relationships_of_type(object_type, objects_of_type, conn)
 
 
-def _insert_many_to_one_relationship(
-    object_type: Any, objects: Sequence[Any], rel: _ResolvedRelationship, conn: Connection
-) -> None:
+def _insert_many_to_one_relationship(objects: Sequence[Any], rel: _ResolvedRelationship, conn: Connection) -> None:
     """Insert the unsaved targets of *rel* and copy the column its foreign key references into each object."""
     _ensure_resolved(rel)
     target_table = getattr(rel.target_types[0], "__table__", None)
     if target_table is None:
         return
-    foreign_key = _scalar_relationship_foreign_key(object_type.__table__, target_table, rel)
+    foreign_key = _scalar_relationship_foreign_key(rel.source_table, target_table, rel)
     if foreign_key is None:
         return
     for instance in objects:
@@ -2743,7 +2739,7 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
             query = _apply_pagination(query)
             return _polymorphic_load(conn, query, klass, stream=stream)
 
-        _populate_collections(klass, results, conn, selected_relationships)
+        _populate_collections(results, conn, selected_relationships)
         _populate_scalar_chains(results, conn, relationships=selected_relationships)
         return results
 
@@ -2808,7 +2804,7 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
                 return None
             return _fast_construct(_single_table_class(klass, flat_row), flat_row)
 
-        _populate_collections(klass, [result], conn, selected_relationships)
+        _populate_collections([result], conn, selected_relationships)
         _populate_scalar_chains([result], conn, relationships=selected_relationships)
         return result
 

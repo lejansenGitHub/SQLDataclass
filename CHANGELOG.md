@@ -6,6 +6,13 @@ All notable changes to SQLDataclass will be documented in this file.
 
 ### Fixed
 
+- **A joined-table child keeps the relationships declared on its parent**:
+  `Employee(Person)` loaded `team=None` while `team_id` was set, left the
+  parent's collections unloaded, and `insert()` / `insert_many()` dropped an
+  unsaved `team` without inserting it or setting `team_id`. The child now
+  has its parent's relationships next to its own, at every level, and each
+  loads and inserts through the foreign key on the table that declares it.
+
 - **A single-table base loads next to its subtypes' columns, each row as
   its subtype**: once a subtype added a column, `Vehicle.load_all()` raised
   `ValidationError` on every row stored as a plain `Vehicle`, and a base
