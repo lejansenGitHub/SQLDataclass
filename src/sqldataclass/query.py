@@ -43,7 +43,7 @@ def _fast_construct(cls: type, data: Any) -> Any:
     Validates through ``validate_python``, which skips the ``__init__`` wrapper
     but runs every validator, so loaded objects behave like constructed ones.
     """
-    validator = getattr(cls, "__pydantic_validator__", None)
+    validator = _load_validator(cls)
     if validator is not None:
         return validator.validate_python(data)
     return cls(**data)
@@ -64,54 +64,71 @@ def _dataclass_schema(cls: type) -> dict[str, Any] | None:
     return schema
 
 
-def _with_positional_fields(dataclass_schema: dict[str, Any]) -> dict[str, Any]:
-    """A copy of a ``dataclass`` schema node whose fields also accept positional arguments.
+def _load_field(field: dict[str, Any]) -> dict[str, Any]:
+    """A copy of a dataclass field schema that accepts a positional value.
+
+    An ``init=False`` field with a default also accepts a value, so a loaded row keeps
+    the stored column instead of the default.
+    """
+    settable = field.get("init", True) or field["schema"]["type"] == "default"
+    return {**field, "kw_only": False, "init": settable}
+
+
+def _load_dataclass_node(dataclass_schema: dict[str, Any]) -> dict[str, Any]:
+    """A copy of a ``dataclass`` schema node that builds the class from a database row.
+
+    Fields go through ``_load_field``. Columns are named after the fields, so fields
+    with an alias accept their name as well (``validate_by_name``).
 
     Workaround: pydantic-core reuses the class's own keyword-only validator for a node
     naming a finished class (since 2.42 also for the top node) unless the node has a
     ``generic_origin``. The class itself as origin changes nothing else.
     """
     arguments = dataclass_schema["schema"]
-    fields = [{**field, "kw_only": False} for field in arguments["fields"]]
+    fields = [_load_field(field) for field in arguments["fields"]]
     return {
         "generic_origin": dataclass_schema["cls"],
         **dataclass_schema,
+        "config": {**dataclass_schema.get("config", {}), "validate_by_name": True},
         "schema": {**arguments, "fields": fields},
     }
 
 
-def _positional_schema(schema: dict[str, Any]) -> dict[str, Any]:
-    """A copy of a dataclass core schema whose top-level dataclass accepts positional arguments.
+def _load_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """A copy of a dataclass core schema whose top-level dataclass is rewritten by ``_load_dataclass_node``.
 
     A self-referencing class's schema is ``definitions`` around a ``definition-ref``;
     then the referenced definition is the one rewritten (nested references to the class
-    accept positional input too, which changes nothing for dicts or instances).
+    accept the same input too, which changes nothing for instances).
     """
     if schema["type"] != "definitions":
-        return _with_positional_fields(schema)
+        return _load_dataclass_node(schema)
     inner = schema["schema"]
     if inner["type"] == "dataclass":
-        return {**schema, "schema": _with_positional_fields(inner)}
+        return {**schema, "schema": _load_dataclass_node(inner)}
     definitions = [
-        _with_positional_fields(definition) if definition.get("ref") == inner["schema_ref"] else definition
+        _load_dataclass_node(definition) if definition.get("ref") == inner["schema_ref"] else definition
         for definition in schema["definitions"]
     ]
     return {**schema, "definitions": definitions}
 
 
 @cache
-def _positional_validator(cls: type) -> SchemaValidator:
-    """A load-only validator for ``cls`` that takes field values positionally.
+def _load_validator(cls: type) -> SchemaValidator | None:
+    """The validator that builds ``cls`` from database rows; ``None`` for a class without one.
 
-    SQLDataclass classes are ``kw_only``, so their own validator rejects positional
-    values. This one is compiled from the same schema with ``kw_only`` switched off: it
+    SQLDataclass classes are ``kw_only`` and their own validator rejects positional
+    values, aliased fields by name and ``init=False`` fields. For a pydantic dataclass
+    this one is compiled from the same schema rewritten by ``_load_dataclass_node``: it
     builds instances of ``cls`` with the same validators, defaults and ``__post_init__``,
-    and spares building a dict per row. Normal construction stays keyword-only.
+    takes a row tuple without building a dict, and takes a dict keyed by column names.
+    Normal construction is unchanged. BaseModels keep their own validator.
     """
-    schema = cls.__pydantic_core_schema__  # type: ignore[attr-defined]  # pydantic dataclass API
     dataclass_schema = _dataclass_schema(cls)
-    assert dataclass_schema is not None  # callers pass pydantic dataclasses only
-    return SchemaValidator(_positional_schema(schema), dataclass_schema.get("config"))
+    if dataclass_schema is None:
+        return getattr(cls, "__pydantic_validator__", None)
+    schema = cls.__pydantic_core_schema__  # type: ignore[attr-defined]  # pydantic dataclass API
+    return SchemaValidator(_load_schema(schema), _load_dataclass_node(dataclass_schema)["config"])
 
 
 def _positional_plan(
@@ -120,21 +137,24 @@ def _positional_plan(
 ) -> tuple[tuple[int, ...], tuple[tuple[str, int], ...]] | None:
     """Row positions of the positional arguments and of the keyword arguments for these keys.
 
-    Arguments follow the schema's field order, which can differ from the declaration
-    order. Positions count every field, ``init=False`` ones included, so the positional
-    part ends at the first field that is missing from the keys or not an ``__init__``
-    argument; later fields go by keyword. ``None`` when positional input could behave
-    differently from a dict: aliased fields, duplicate keys, keys naming ``init=False``
-    fields, or unknown keys on a class that does not ignore extra input.
+    ``schema`` is a node from ``_load_dataclass_node``. Arguments follow the schema's
+    field order, which can differ from the declaration order. Positions count every
+    field, ``init=False`` ones included, so the positional part ends at the first field
+    that is missing from the keys or not an ``__init__`` argument; later fields go by
+    keyword. ``None`` when positional input could behave differently from a dict:
+    duplicate keys, keys naming ``init=False`` fields, or unknown keys on a class that
+    does not ignore extra input or that has aliases (the key may be one).
     """
     fields = schema["schema"]["fields"]
-    if len(set(keys)) != len(keys) or any(field.get("validation_alias") for field in fields):
+    if len(set(keys)) != len(keys):
         return None
     init_names = [field["name"] for field in fields if field.get("init", True)]
     unknown = set(keys) - set(init_names)
     if unknown & {field["name"] for field in fields}:
         return None
-    if unknown and schema.get("config", {}).get("extra_fields_behavior", "ignore") != "ignore":
+    ignores_extra = schema.get("config", {}).get("extra_fields_behavior", "ignore") == "ignore"
+    has_aliases = any(field.get("validation_alias") for field in fields)
+    if unknown and (has_aliases or not ignores_extra):
         return None
     positions = {key: position for position, key in enumerate(keys)}
     leading = [
@@ -164,19 +184,19 @@ def row_builder(cls: type, keys: tuple[str, ...]) -> RowBuilder:
     BaseModels and pydantic dataclasses the positional path cannot serve are
     validated from a dict; other classes are called with the row as keywords.
     """
-    validator = getattr(cls, "__pydantic_validator__", None)
+    validator = _load_validator(cls)
     if validator is None:
         return lambda row: cls(**dict(zip(keys, row, strict=True)))
+    validate = validator.validate_python
 
     def from_dict(row: Sequence[Any]) -> Any:
-        return validator.validate_python(dict(zip(keys, row, strict=True)))
+        return validate(dict(zip(keys, row, strict=True)))
 
     schema = _dataclass_schema(cls)
-    plan = None if schema is None else _positional_plan(schema, keys)
+    plan = None if schema is None else _positional_plan(_load_dataclass_node(schema), keys)
     if plan is None:
         return from_dict
     argument_positions, keyword_positions = plan
-    validate = _positional_validator(cls).validate_python
     arguments_of = _tuple_getter(argument_positions)
 
     def positional(row: Sequence[Any]) -> Any:

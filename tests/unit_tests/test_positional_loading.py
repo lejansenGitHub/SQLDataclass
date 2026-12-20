@@ -19,7 +19,14 @@ from sqlalchemy import create_engine, insert, select
 from sqlalchemy.engine import Connection
 
 from sqldataclass import Field, SQLDataclass
-from sqldataclass.query import _dataclass_schema, _positional_plan, _positional_validator, load_all, row_builder
+from sqldataclass.query import (
+    _dataclass_schema,
+    _load_dataclass_node,
+    _load_validator,
+    _positional_plan,
+    load_all,
+    row_builder,
+)
 
 
 class PlHero(SQLDataclass, table=True):
@@ -81,6 +88,24 @@ class PlComputed:
     id: int
     cached: int = dataclass_field(default=0, init=False)
     label: str = ""
+
+
+@pydantic_dataclass(kw_only=True, slots=True)
+class PlDerived:
+    """``doubled`` has no default; ``__post_init__`` computes it."""
+
+    id: int
+    doubled: int = Field(init=False)
+
+    def __post_init__(self) -> None:
+        self.doubled = self.id * 2
+
+
+@pydantic_dataclass
+class PlLabelled:
+    """Ignores extra input, so an unknown key that is really the alias would be dropped by positional input."""
+
+    display: str = Field(default="", alias="displayName")
 
 
 class PlHeroModel(BaseModel):
@@ -211,17 +236,22 @@ def test_self_referencing_dataclass_loads_positionally() -> None:
     [
         (PlHero, (1, 36, " ada ", "a"), PlHero(id=1, name="ada", age=36, secret_name="a")),
         (PlNode, (1, [{"id": 2}]), PlNode(id=1, children=[PlNode(id=2)])),
+        (PlAliased, (1, "shown"), PlAliased(id=1, displayLabel="shown")),
     ],
-    ids=["flat", "self_referencing"],
+    ids=["flat", "self_referencing", "aliased"],
 )
-def test_positional_validator_accepts_a_row_tuple(cls: type, arguments: tuple[object, ...], expected: object) -> None:
+def test_load_validator_accepts_a_row_tuple(cls: type, arguments: tuple[object, ...], expected: object) -> None:
     """The load-only validator itself must take positional values (in schema field order).
 
     ``load_all`` falls back to dict validation when it raises, which builds the same
     objects, so only this check shows that the positional path is really taken.
     """
+    # --- Arrange ---
+    validator = _load_validator(cls)
+    assert validator is not None
+
     # --- Act ---
-    loaded = _positional_validator(cls).validate_python(ArgsKwargs(arguments))
+    loaded = validator.validate_python(ArgsKwargs(arguments))
 
     # --- Assert ---
     assert loaded == expected
@@ -253,6 +283,30 @@ def test_field_after_an_init_false_field_gets_its_value() -> None:
     assert computed.cached == 0
 
 
+def test_init_false_field_with_a_default_takes_the_stored_value() -> None:
+    """A column with ``init=False`` holds a stored value; loading must keep it instead of the default."""
+    # --- Arrange ---
+    build = row_builder(PlComputed, ("id", "cached", "label"))
+
+    # --- Act ---
+    computed = build((1, 5, "kept"))
+
+    # --- Assert ---
+    assert (computed.cached, computed.label) == (5, "kept")
+
+
+def test_init_false_field_without_a_default_is_left_to_post_init() -> None:
+    """Without a default ``doubled`` stays out of the input, so a row without it still loads."""
+    # --- Arrange ---
+    build = row_builder(PlDerived, ("id",))
+
+    # --- Act ---
+    derived = build((3,))
+
+    # --- Assert ---
+    assert derived.doubled == 6
+
+
 def test_load_all_still_calls_plain_classes_with_keywords() -> None:
     """Classes without a pydantic validator, like a stdlib dataclass, are constructed from the row as keywords."""
     # --- Arrange ---
@@ -270,7 +324,7 @@ def test_load_all_still_calls_plain_classes_with_keywords() -> None:
 def _plan(cls: type, keys: tuple[str, ...]) -> object:
     schema = _dataclass_schema(cls)
     assert schema is not None
-    return _positional_plan(schema, keys)
+    return _positional_plan(_load_dataclass_node(schema), keys)
 
 
 def test_all_columns_in_field_order_need_no_keywords() -> None:
@@ -286,10 +340,19 @@ def test_all_columns_in_field_order_need_no_keywords() -> None:
     assert plan == ((0, 2, 1, 3), ())
 
 
-def test_aliased_fields_fall_back_to_dict_validation() -> None:
-    """An alias changes which key a dict must use, so positional input could fill a field dict input leaves empty."""
+def test_aliased_fields_named_by_their_column_load_positionally() -> None:
+    """Columns are named after the fields, so ``label`` is a known key even though the alias is ``displayLabel``."""
     # --- Act ---
     plan = _plan(PlAliased, ("id", "label"))
+
+    # --- Assert ---
+    assert plan == ((0, 1), ())
+
+
+def test_unknown_keys_fall_back_when_the_class_has_aliases() -> None:
+    """``displayName`` is no field name but the alias; only dict validation fills ``display`` from it."""
+    # --- Act ---
+    plan = _plan(PlLabelled, ("displayName",))
 
     # --- Assert ---
     assert plan is None
@@ -305,9 +368,9 @@ def test_duplicate_keys_fall_back_to_dict_validation() -> None:
 
 
 def test_keys_naming_init_false_fields_fall_back_to_dict_validation() -> None:
-    """``cached`` is not an ``__init__`` argument; only dict validation knows how pydantic treats it as input."""
+    """``doubled`` is not an ``__init__`` argument; only dict validation knows how pydantic treats it as input."""
     # --- Act ---
-    plan = _plan(PlComputed, ("id", "cached"))
+    plan = _plan(PlDerived, ("id", "doubled"))
 
     # --- Assert ---
     assert plan is None

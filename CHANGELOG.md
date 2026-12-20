@@ -13,6 +13,14 @@ All notable changes to SQLDataclass will be documented in this file.
   correct). Self-referencing classes never loaded positionally on any
   version. SQLite, 100k × 20, pydantic-core 2.50.5: building the objects
   3,837 → 1,293 ns/row; `load_all` 6,281 → 3,742 ns/row.
+- **Fields with `Field(alias=...)` load** — insert stores them under the
+  field (column) name, but loading accepted only the alias, so
+  `load_all`/`load_one` and relationship loads raised `ValidationError`, and
+  an aliased field on a single-table child silently loaded as its default.
+  Loading now accepts the field name as well as the alias; aliased classes
+  also take the positional path. The same load validator keeps the stored
+  value of an `init=False` column with a default, which used to break every
+  load and `clone()`.
 
 - **Relationship loading works for any number of parents** — one-to-many,
   many-to-many and many-to-one chain loading bound every parent id as its own
@@ -51,6 +59,26 @@ All notable changes to SQLDataclass will be documented in this file.
   values against the column the FK references instead of the primary key, so
   an FK to a unique non-PK column no longer attaches children to the parent
   whose id equals that value.
+
+- **Models build their tables on Python 3.14** — on CPython 3.14 a model module
+  without `from __future__ import annotations` produced a table without
+  columns: `select()` rendered `SELECT  FROM hero`, `create_all` failed on
+  SQLite and loading from Postgres failed with "Field required". Single-table
+  and joined-table inheritance children and response models lost their own
+  fields the same way. Python 3.14 is now tested in CI.
+
+- **One-to-many targets given as `ForwardRef` load their children** — a
+  relationship whose target class is defined later, written `list[Hero]` on
+  Python 3.14 or `List["Hero"]` on any version, silently loaded as `None`.
+- **Many-to-one targets named as forward references load** — a relationship
+  to a model defined later, written `"Team | None"` (or `Team | None` on
+  Python 3.14), silently loaded as `None`; a non-optional `"Team"` raised a
+  `ValidationError` on `load_all` and `load_one`. Such targets now resolve
+  on first load like `list["Hero"]`. A self-reference
+  (`manager: "Employee | None"`) loads instead of failing with "ambiguous
+  column name": a table already in the query is joined through an alias,
+  while the first join of a table stays unaliased, so filters on target
+  columns (`where=Team.c.name == ...`) keep working.
 
 ## [0.4.3] - 2026-11-20
 
