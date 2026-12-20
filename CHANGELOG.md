@@ -13,6 +13,7 @@ All notable changes to SQLDataclass will be documented in this file.
   correct). Self-referencing classes never loaded positionally on any
   version. SQLite, 100k × 20, pydantic-core 2.50.5: building the objects
   3,837 → 1,293 ns/row; `load_all` 6,281 → 3,742 ns/row.
+
 - **Fields with `Field(alias=...)` load** — insert stores them under the
   field (column) name, but loading accepted only the alias, so
   `load_all`/`load_one` and relationship loads raised `ValidationError`, and
@@ -29,6 +30,7 @@ All notable changes to SQLDataclass will be documented in this file.
   relationship failed on Postgres with "number of parameters must be between
   0 and 65535"; SQLite raised "too many SQL variables" above its limit (999
   before 3.32, 32,766 after). The ids now go in batches of 999.
+
 - **Single-table inheritance children map their own fields like a plain
   table** — child columns were built from the raw annotation alone: `unique`,
   `index`, `foreign_key`, `sa_type`, `server_default`, `server_managed` and
@@ -37,9 +39,11 @@ All notable changes to SQLDataclass will be documented in this file.
   on the child was dropped, and child `dict`/`list` values were stored as
   NULL. A child field whose type has no column mapping now raises `TypeError`
   like on a plain table instead of being skipped silently.
+
 - **`insert_many()` and `upsert()` set the single-table discriminator** — the
   rows were written with an empty discriminator, so `Child.load_all()` never
   returned them.
+
 - **`insert_many()` writes every row's values** — rows leave out None for
   the primary key and server-default columns, but the bulk INSERT took its
   columns from the first row: `[Hero(name="a"), Hero(id=100, status="approved")]`
@@ -48,6 +52,7 @@ All notable changes to SQLDataclass will be documented in this file.
   of rows with the same columns now gets its own statement. Joined-table
   inheritance `insert_many()` wrote explicit NULL into server-default columns
   where `insert()` let the database fill them; both now share one path.
+
 - **Collections load through the foreign key they mean** — a self-referential
   many-to-many (friends) returned each person as their own friend, and a
   one-to-many whose child has two FKs to the parent (home and away club) was
@@ -59,6 +64,7 @@ All notable changes to SQLDataclass will be documented in this file.
   values against the column the FK references instead of the primary key, so
   an FK to a unique non-PK column no longer attaches children to the parent
   whose id equals that value.
+
 - **Models with the same table name in two schemas stay apart** — the model
   and single-table-inheritance registries were keyed by the bare table name.
   With `hero`/`team` in the schemas `live` and `archive`, loading a live team
@@ -80,6 +86,7 @@ All notable changes to SQLDataclass will be documented in this file.
 - **One-to-many targets given as `ForwardRef` load their children** — a
   relationship whose target class is defined later, written `list[Hero]` on
   Python 3.14 or `List["Hero"]` on any version, silently loaded as `None`.
+
 - **Many-to-one targets named as forward references load** — a relationship
   to a model defined later, written `"Team | None"` (or `Team | None` on
   Python 3.14), silently loaded as `None`; a non-optional `"Team"` raised a
@@ -89,6 +96,14 @@ All notable changes to SQLDataclass will be documented in this file.
   column name": a table already in the query is joined through an alias,
   while the first join of a table stays unaliased, so filters on target
   columns (`where=Team.c.name == ...`) keep working.
+
+- **`SQLDataclass` fields may be named `c`, `metadata` or like a query
+  method** — a table model with a field named `c`, `metadata`, `select`,
+  `load_all`, `load_one`, `insert_many`, `update`, `delete`, `insert`,
+  `upsert`, `insert_if_absent` or `to_dict` could not be created or loaded:
+  `AttributeError: '...' object attribute 'c' is read-only`. Instances now
+  hold the field and the class keeps `Model.c`, `Model.metadata` and the
+  query methods, as `SQLModel` already did.
 
 ## [0.4.3] - 2026-11-20
 
