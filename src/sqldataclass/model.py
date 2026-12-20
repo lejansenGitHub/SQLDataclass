@@ -86,6 +86,7 @@ from sqlalchemy import (
     String,
     Table,
     Time,
+    and_,
 )
 from sqlalchemy import Uuid as SAUuid
 from sqlalchemy import (
@@ -2551,6 +2552,20 @@ def _jti_delete(klass: Any, conn: Connection, where: Any) -> int:
     return len(pk_values)
 
 
+def _primary_key_where(instance: Any) -> Any:
+    """``WHERE`` clause that matches the row of *instance* by its primary key."""
+    klass = type(instance)
+    primary_key_columns = list(klass.__table__.primary_key.columns)
+    if not primary_key_columns:
+        msg = f"{klass.__name__} has no primary key, so a single row cannot be addressed"
+        raise ValueError(msg)
+    values = [getattr(instance, column.name) for column in primary_key_columns]
+    if any(value is None for value in values):
+        msg = f"{klass.__name__} instance has no primary key value; insert it first"
+        raise ValueError(msg)
+    return and_(*(column == value for column, value in zip(primary_key_columns, values, strict=True)))
+
+
 def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches many methods in one pass
     """Attach query/write convenience methods to a table class."""
 
@@ -2897,6 +2912,33 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
         result = conn.execute(stmt)
         return result.rowcount
 
+    def _model_update_row(self: Any, conn: Connection | None = None, *, fields: Iterable[str] | None = None) -> bool:
+        """Write this instance's column values to its row, found by primary key.
+
+        *fields* limits the update to those columns; by default every column
+        except the primary key and ``server_managed`` columns is written.
+        Returns ``False`` when no row has this primary key.
+        """
+        klass = type(self)
+        where = _primary_key_where(self)
+        primary_key_names = frozenset(column.name for column in klass.__table__.primary_key.columns)
+        values = _flatten_for_table(self, exclude_keys=primary_key_names, strip_server_defaults=False)
+        if fields is not None:
+            requested = frozenset(fields)
+            unknown = requested - values.keys()
+            if unknown:
+                msg = (
+                    f"{klass.__name__}.update_row() cannot write {sorted(unknown)}: only non-key, "
+                    "non-server-managed columns can be updated"
+                )
+                raise ValueError(msg)
+            values = {name: values[name] for name in requested}
+        return _model_update(klass, values, conn, where=where) > 0
+
+    def _model_delete_row(self: Any, conn: Connection | None = None) -> bool:
+        """Delete this instance's row, found by primary key. Returns ``False`` when no row has this key."""
+        return _model_delete(type(self), conn, where=_primary_key_where(self)) > 0
+
     def _model_to_dict(self: Any, *, exclude_keys: frozenset[str] = frozenset()) -> dict[str, Any]:
         """Convert to a flat dict of all column fields, including None values."""
         return _flatten_for_table(self, exclude_keys=exclude_keys, strip_server_defaults=False)
@@ -2910,6 +2952,8 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
     cls.insert = _model_insert
     cls.upsert = _model_upsert
     cls.insert_if_absent = _model_insert_if_absent
+    cls.update_row = _model_update_row
+    cls.delete_row = _model_delete_row
     cls.to_dict = _model_to_dict
 
 
@@ -3130,6 +3174,10 @@ class SQLDataclass(metaclass=SQLDataclassMeta):
         def upsert(self, conn: Connection | None = None, *, index_elements: list[str]) -> None: ...
 
         def insert_if_absent(self, conn: Connection | None = None, *, conflict_columns: list[str]) -> bool: ...
+
+        def update_row(self, conn: Connection | None = None, *, fields: Iterable[str] | None = None) -> bool: ...
+
+        def delete_row(self, conn: Connection | None = None) -> bool: ...
 
         def to_dict(self, *, exclude_keys: frozenset[str] = frozenset()) -> dict[str, Any]: ...
 
