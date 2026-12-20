@@ -181,13 +181,13 @@ class SQLModel(pydantic.BaseModel):
         for col in sa_table.columns:
             for fk in col.foreign_keys:
                 try:
-                    fk_map[fk.column.table.name] = col
+                    fk_map[fk.column.table.fullname] = col
                 except Exception:
                     pass
         cls.__fk_map__ = fk_map  # type: ignore[attr-defined]  # FK lookup map stored dynamically on table classes
 
         _attach_convenience_methods(cls)
-        _MODEL_REGISTRY[tablename] = cls
+        _MODEL_REGISTRY[sa_table.fullname] = cls
 
         # Versioned models: validate the version field
         versioned: bool = getattr(cls, "_sqlmodel_pending_versioned__", False)

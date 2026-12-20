@@ -6,6 +6,97 @@ All notable changes to SQLDataclass will be documented in this file.
 
 ### Fixed
 
+- **Positional loading works on pydantic 2.13 and newer** (pydantic-core
+  2.42+) — the load-only validator was replaced by the class's own
+  keyword-only one, so every row raised, was validated again from a dict,
+  and `SQLDataclass` loading was slower than before 0.4.3 (results stayed
+  correct). Self-referencing classes never loaded positionally on any
+  version. SQLite, 100k × 20, pydantic-core 2.50.5: building the objects
+  3,837 → 1,293 ns/row; `load_all` 6,281 → 3,742 ns/row.
+
+- **Fields with `Field(alias=...)` load** — insert stores them under the
+  field (column) name, but loading accepted only the alias, so
+  `load_all`/`load_one` and relationship loads raised `ValidationError`, and
+  an aliased field on a single-table child silently loaded as its default.
+  Loading now accepts the field name as well as the alias; aliased classes
+  also take the positional path. The same load validator keeps the stored
+  value of an `init=False` column with a default, which used to break every
+  load and `clone()`.
+
+- **Relationship loading works for any number of parents** — one-to-many,
+  many-to-many and many-to-one chain loading bound every parent id as its own
+  parameter of one `IN (...)` list, and so did deleting joined-table
+  inheritance children. `load_all` over 100,000 heroes with a many-to-many
+  relationship failed on Postgres with "number of parameters must be between
+  0 and 65535"; SQLite raised "too many SQL variables" above its limit (999
+  before 3.32, 32,766 after). The ids now go in batches of 999.
+
+- **Single-table inheritance children map their own fields like a plain
+  table** — child columns were built from the raw annotation alone: `unique`,
+  `index`, `foreign_key`, `sa_type`, `server_default`, `server_managed` and
+  `column=False` were ignored, string annotations (`from __future__ import
+  annotations`) and `Annotated[...]` fields got no column, a `Relationship()`
+  on the child was dropped, and child `dict`/`list` values were stored as
+  NULL. A child field whose type has no column mapping now raises `TypeError`
+  like on a plain table instead of being skipped silently.
+
+- **`insert_many()` and `upsert()` set the single-table discriminator** — the
+  rows were written with an empty discriminator, so `Child.load_all()` never
+  returned them.
+
+- **`insert_many()` writes every row's values** — rows leave out None for
+  the primary key and server-default columns, but the bulk INSERT took its
+  columns from the first row: `[Hero(name="a"), Hero(id=100, status="approved")]`
+  stored the second row with a generated id and the default status, and the
+  reverse order raised "A value is required for bind parameter 'id'". Each run
+  of rows with the same columns now gets its own statement. Joined-table
+  inheritance `insert_many()` wrote explicit NULL into server-default columns
+  where `insert()` let the database fill them; both now share one path.
+
+- **Collections load through the foreign key they mean** — a self-referential
+  many-to-many (friends) returned each person as their own friend, and a
+  one-to-many whose child has two FKs to the parent (home and away club) was
+  filled through whichever FK came first. `Relationship(foreign_key=...)` on a
+  collection now names the column on the child or link model that references
+  this model (it raised `TypeError` before); a link model's other FK leads to
+  the target. Loading raises `TypeError` instead of guessing when several
+  columns qualify. Collections and nested many-to-one reloads also match FK
+  values against the column the FK references instead of the primary key, so
+  an FK to a unique non-PK column no longer attaches children to the parent
+  whose id equals that value.
+
+- **Models with the same table name in two schemas stay apart** — the model
+  and single-table-inheritance registries were keyed by the bare table name.
+  With `hero`/`team` in the schemas `live` and `archive`, loading a live team
+  joined on the archive hero's foreign key: a cartesian product, every live
+  hero repeated once per archive hero. Two STI hierarchies on same-named
+  tables built rows as the other hierarchy's classes and lost their fields.
+  Generated foreign keys (implicit `{name}_id`, the joined-inheritance child
+  key) dropped the target's schema, so `create_all` raised
+  `NoReferencedTableError`. Registries and generated foreign keys now use the
+  schema-qualified table name.
+
+- **Models build their tables on Python 3.14** — on CPython 3.14 a model module
+  without `from __future__ import annotations` produced a table without
+  columns: `select()` rendered `SELECT  FROM hero`, `create_all` failed on
+  SQLite and loading from Postgres failed with "Field required". Single-table
+  and joined-table inheritance children and response models lost their own
+  fields the same way. Python 3.14 is now tested in CI.
+
+- **One-to-many targets given as `ForwardRef` load their children** — a
+  relationship whose target class is defined later, written `list[Hero]` on
+  Python 3.14 or `List["Hero"]` on any version, silently loaded as `None`.
+
+- **Many-to-one targets named as forward references load** — a relationship
+  to a model defined later, written `"Team | None"` (or `Team | None` on
+  Python 3.14), silently loaded as `None`; a non-optional `"Team"` raised a
+  `ValidationError` on `load_all` and `load_one`. Such targets now resolve
+  on first load like `list["Hero"]`. A self-reference
+  (`manager: "Employee | None"`) loads instead of failing with "ambiguous
+  column name": a table already in the query is joined through an alias,
+  while the first join of a table stays unaliased, so filters on target
+  columns (`where=Team.c.name == ...`) keep working.
+
 - **`SQLDataclass` fields may be named `c`, `metadata` or like a query
   method** — a table model with a field named `c`, `metadata`, `select`,
   `load_all`, `load_one`, `insert_many`, `update`, `delete`, `insert`,
