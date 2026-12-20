@@ -9,6 +9,7 @@ from sqlalchemy import MetaData, create_engine
 from sqlalchemy.engine import Connection
 
 from sqldataclass import Field, SQLDataclass
+from tests.util.sqlite import LOWEST_SQLITE_PARAMETER_LIMIT, lower_sqlite_parameter_limit
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -430,6 +431,32 @@ def test_delete_removes_from_both_tables(engine_and_connection: tuple[object, Co
     assert len(parent_rows) == 1
 
 
+def test_delete_over_parameter_limit_removes_every_row(engine_and_connection: tuple[object, Connection]) -> None:
+    """Deleting more rows than one statement may bind clears both tables."""
+    engine, connection = engine_and_connection
+
+    class Person(SQLDataclass, table=True):
+        __tablename__ = "jti_persons_delete_many"
+        id: int | None = Field(default=None, primary_key=True)
+
+    class Employee(Person, table=True):
+        __tablename__ = "jti_employees_delete_many"
+        department: str = ""
+
+    _create_tables(engine, Employee)
+    lower_sqlite_parameter_limit(connection)
+    person_ids = range(1, LOWEST_SQLITE_PARAMETER_LIMIT + 2)
+    connection.execute(Person.__table__.insert(), [{"id": person_id} for person_id in person_ids])
+    connection.execute(Employee.__table__.insert(), [{"id": person_id, "department": ""} for person_id in person_ids])
+
+    deleted = Employee.delete(connection)
+
+    # --- Assert ---
+    assert deleted == len(person_ids)
+    assert connection.execute(Employee.__table__.select()).fetchall() == []
+    assert connection.execute(Person.__table__.select()).fetchall() == []
+
+
 # ---------------------------------------------------------------------------
 # insert_many
 # ---------------------------------------------------------------------------
@@ -463,6 +490,65 @@ def test_insert_many(engine_and_connection: tuple[object, Connection]) -> None:
     # --- Assert ---
     assert len(results) == 3
     assert {r.name for r in results} == {"Alice", "Bob", "Charlie"}
+
+
+def test_insert_many_leaves_none_server_defaults_to_the_database(
+    engine_and_connection: tuple[object, Connection],
+) -> None:
+    """insert_many fills server defaults on every level like insert() does, instead of writing NULL."""
+    engine, connection = engine_and_connection
+
+    class Person(SQLDataclass, table=True):
+        __tablename__ = "jti_persons_many_server_default"
+        id: int | None = Field(default=None, primary_key=True)
+        name: str = ""
+        status: str | None = Field(default=None, server_default="new")
+
+    class Employee(Person, table=True):
+        __tablename__ = "jti_employees_many_server_default"
+        level: str | None = Field(default=None, server_default="junior")
+
+    _create_tables(engine, Employee)
+
+    Employee(name="single").insert(connection)
+    bulk = Employee(name="bulk")
+    Employee.insert_many(connection, objects=[bulk])
+
+    rows = connection.exec_driver_sql(
+        "SELECT name, status, level FROM jti_persons_many_server_default"
+        " JOIN jti_employees_many_server_default USING (id) ORDER BY id"
+    ).fetchall()
+
+    # --- Assert ---
+    assert rows == [("single", "new", "junior"), ("bulk", "new", "junior")]
+    assert (bulk.status, bulk.level) == ("new", "junior")
+
+
+def test_insert_many_keeps_values_only_later_rows_carry(engine_and_connection: tuple[object, Connection]) -> None:
+    """An explicit PK or server-default value on a later row is written and returned to the right object."""
+    engine, connection = engine_and_connection
+
+    class Person(SQLDataclass, table=True):
+        __tablename__ = "jti_persons_many_mixed"
+        id: int | None = Field(default=None, primary_key=True)
+        name: str = ""
+
+    class Employee(Person, table=True):
+        __tablename__ = "jti_employees_many_mixed"
+        level: str | None = Field(default=None, server_default="junior")
+
+    _create_tables(engine, Employee)
+
+    objects = [Employee(name="a"), Employee(id=100, name="b", level="senior"), Employee(name="c")]
+    Employee.insert_many(connection, objects=objects)
+
+    rows = connection.exec_driver_sql(
+        "SELECT id, name, level FROM jti_persons_many_mixed JOIN jti_employees_many_mixed USING (id) ORDER BY id"
+    ).fetchall()
+
+    # --- Assert ---
+    assert rows == [(1, "a", "junior"), (100, "b", "senior"), (101, "c", "junior")]
+    assert [(employee.id, employee.level) for employee in objects] == [(1, "junior"), (100, "senior"), (101, "junior")]
 
 
 # ---------------------------------------------------------------------------
