@@ -22,6 +22,34 @@ All notable changes to SQLDataclass will be documented in this file.
   value of an `init=False` column with a default, which used to break every
   load and `clone()`.
 
+- **Relationship loading works for any number of parents** — one-to-many,
+  many-to-many and many-to-one chain loading bound every parent id as its own
+  parameter of one `IN (...)` list, and so did deleting joined-table
+  inheritance children. `load_all` over 100,000 heroes with a many-to-many
+  relationship failed on Postgres with "number of parameters must be between
+  0 and 65535"; SQLite raised "too many SQL variables" above its limit (999
+  before 3.32, 32,766 after). The ids now go in batches of 999.
+
+- **Models build their tables on Python 3.14** — on CPython 3.14 a model module
+  without `from __future__ import annotations` produced a table without
+  columns: `select()` rendered `SELECT  FROM hero`, `create_all` failed on
+  SQLite and loading from Postgres failed with "Field required". Single-table
+  and joined-table inheritance children and response models lost their own
+  fields the same way. Python 3.14 is now tested in CI.
+
+- **One-to-many targets given as `ForwardRef` load their children** — a
+  relationship whose target class is defined later, written `list[Hero]` on
+  Python 3.14 or `List["Hero"]` on any version, silently loaded as `None`.
+- **Many-to-one targets named as forward references load** — a relationship
+  to a model defined later, written `"Team | None"` (or `Team | None` on
+  Python 3.14), silently loaded as `None`; a non-optional `"Team"` raised a
+  `ValidationError` on `load_all` and `load_one`. Such targets now resolve
+  on first load like `list["Hero"]`. A self-reference
+  (`manager: "Employee | None"`) loads instead of failing with "ambiguous
+  column name": a table already in the query is joined through an alias,
+  while the first join of a table stays unaliased, so filters on target
+  columns (`where=Team.c.name == ...`) keep working.
+
 ## [0.4.3] - 2026-11-20
 
 ### Changed

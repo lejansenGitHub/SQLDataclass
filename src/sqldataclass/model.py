@@ -34,7 +34,9 @@ Discriminated unions::
 from __future__ import annotations
 
 import re
+import sys
 import types
+from collections.abc import Iterator
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
@@ -48,6 +50,7 @@ from typing import (
     Annotated,
     Any,
     ClassVar,
+    ForwardRef,
     Literal,
     Self,
     Sequence,
@@ -90,6 +93,7 @@ from sqlalchemy import (
     update as sa_update,
 )
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.types import TypeEngine
 
 # ---------------------------------------------------------------------------
@@ -709,6 +713,20 @@ class _ResolvedRelationship:
     join_type: JoinType = JoinType.OUTER
 
 
+def _forward_ref_name(target_type: Any) -> Any:
+    """Return a forward-referenced target (``ForwardRef("Team")``, ``"Team | None"``) as its class name.
+
+    That name is the form ``_resolve_forward_ref`` looks up later. Other targets pass through.
+    """
+    if isinstance(target_type, ForwardRef):
+        target_type = target_type.__forward_arg__
+    if isinstance(target_type, str):
+        names = [name.strip() for name in target_type.split("|") if name.strip() != "None"]
+        if len(names) == 1:
+            return names[0]
+    return target_type
+
+
 def _resolve_relationships(
     cls: Any,
     annotations: dict[str, Any],
@@ -757,7 +775,7 @@ def _resolve_relationships(
 
         rels[field_name] = _ResolvedRelationship(
             field_name=field_name,
-            target_types=target_types,
+            target_types=[_forward_ref_name(target_type) for target_type in target_types],
             discriminator=rel_info.discriminator,
             is_optional=is_optional or kind in ("many_to_one", "polymorphic_fk"),
             kind=kind,
@@ -770,17 +788,17 @@ def _resolve_relationships(
     return rels
 
 
-def _find_fk_join_condition(source_table: Table, target_table: Table) -> Any | None:
-    """Find the join condition from FKs on source that reference target."""
+def _find_fk_join_condition(source_table: Table, target_table: Table, target_from: Any) -> Any | None:
+    """Find the join condition from FKs on source that reference target, on ``target_from`` (the table or its alias)."""
     for col in source_table.columns:
         for fk in col.foreign_keys:
             if fk.column.table is target_table:
-                return col == fk.column
+                return col == target_from.c[fk.column.name]
     # Also check reverse: target FK → source
     for col in target_table.columns:
         for fk in col.foreign_keys:
             if fk.column.table is source_table:
-                return col == fk.column
+                return target_from.c[col.name] == fk.column
     return None
 
 
@@ -825,7 +843,10 @@ def _build_joined_query(cls: Any, where: Any = None, order_by: Any = None) -> An
     """Build a SELECT with labeled columns and JOINs for scalar relationships.
 
     Collection relationships (one-to-many, many-to-many) are loaded via
-    separate queries in ``_populate_collections``, not via JOINs.
+    separate queries in ``_populate_collections``, not via JOINs. The first join
+    of a table stays unaliased, so ``where=Team.c.name == ...`` filters it; a
+    table already in the FROM (self-reference, second relationship to it) is
+    joined through a per-field alias.
     """
     base_table: Table = cls.__table__
     relationships: dict[str, _ResolvedRelationship] = cls.__relationships__
@@ -836,6 +857,7 @@ def _build_joined_query(cls: Any, where: Any = None, order_by: Any = None) -> An
     # Build join chain — only for scalar relationships (many-to-one, discriminated,
     # polymorphic-FK).
     base_from: Any = base_table
+    joined_tables: set[Table] = {base_table}
     for field_name, rel in relationships.items():
         if rel.kind in ("one_to_many", "many_to_many"):
             continue  # loaded separately
@@ -863,19 +885,26 @@ def _build_joined_query(cls: Any, where: Any = None, order_by: Any = None) -> An
                     local_col == target_alias.c[pk_name],
                 )
             continue
+        _ensure_resolved(rel)
         for target_type in rel.target_types:
             if not hasattr(target_type, "__table__"):
                 continue
             target_table = target_type.__table__
+            target_from = (
+                target_table.alias(f"{field_name}__{target_table.name}")
+                if target_table in joined_tables
+                else target_table
+            )
+            joined_tables.add(target_table)
             prefix = f"__{field_name}__{target_table.name}__"
-            labeled.extend(c.label(f"{prefix}{c.name}") for c in target_table.columns)
+            labeled.extend(c.label(f"{prefix}{c.name}") for c in target_from.columns)
 
-            join_cond = _find_fk_join_condition(base_table, target_table)
+            join_cond = _find_fk_join_condition(base_table, target_table, target_from)
             if join_cond is not None:
                 if rel.join_type is JoinType.INNER:
-                    base_from = base_from.join(target_table, join_cond)
+                    base_from = base_from.join(target_from, join_cond)
                 else:
-                    base_from = base_from.outerjoin(target_table, join_cond)
+                    base_from = base_from.outerjoin(target_from, join_cond)
 
     query = sa_select(*labeled).select_from(base_from)
 
@@ -1022,6 +1051,16 @@ def _find_fk_column(child_table: Table, parent_table: Table) -> Column[Any] | No
     return None
 
 
+_MAX_IDS_PER_IN = 999
+"""Values per ``IN`` list: 999 is SQLite's bound-parameter limit before 3.32, the lowest of the supported databases."""
+
+
+def _in_batches(column: ColumnElement[Any], values: Sequence[Any]) -> Iterator[ColumnElement[bool]]:
+    """Yield ``column IN (...)`` conditions covering *values*, at most ``_MAX_IDS_PER_IN`` values each."""
+    for start in range(0, len(values), _MAX_IDS_PER_IN):
+        yield column.in_(values[start : start + _MAX_IDS_PER_IN])
+
+
 def _resolve_forward_ref(tp: Any) -> Any:
     """Resolve a string forward reference to a model class via the registry."""
     if isinstance(tp, str):
@@ -1074,11 +1113,9 @@ def _populate_collections(  # noqa: PLR0912  # many relationship variants requir
     parent_table: Table = cls.__table__
     pk_cols = _get_pk_columns(cls)
     pk_names = [c.name for c in pk_cols]
-    parent_pks: list[Any] = []
     pk_to_parents: dict[Any, list[Any]] = {}
     for p in parents:
         pk_val = _get_pk_value(p, pk_names)
-        parent_pks.append(pk_val)
         pk_to_parents.setdefault(pk_val, []).append(p)
 
     all_loaded_children: list[Any] = []
@@ -1095,7 +1132,6 @@ def _populate_collections(  # noqa: PLR0912  # many relationship variants requir
                 field_name,
                 child_type=child_type,
                 parent_table=parent_table,
-                parent_pks=parent_pks,
                 pk_to_parents=pk_to_parents,
                 order_by=rel.order_by,
                 back_populates=rel.back_populates,
@@ -1107,7 +1143,6 @@ def _populate_collections(  # noqa: PLR0912  # many relationship variants requir
                 target_type=child_type,
                 link_model=rel.link_model,
                 parent_table=parent_table,
-                parent_pks=parent_pks,
                 pk_to_parents=pk_to_parents,
                 order_by=rel.order_by,
             )
@@ -1159,12 +1194,12 @@ def _reload_scalar_relationships(objects: list[Any], cls: Any, conn: Connection)
             continue
 
         # Collect FK values for objects where this relationship is None
-        fk_values: list[Any] = []
+        fk_values: set[Any] = set()
         for obj in objects:
             if getattr(obj, rel.field_name, None) is None:
                 fk_val = getattr(obj, fk_field, None)
                 if fk_val is not None:
-                    fk_values.append(fk_val)
+                    fk_values.add(fk_val)
 
         if not fk_values:
             continue
@@ -1172,12 +1207,13 @@ def _reload_scalar_relationships(objects: list[Any], cls: Any, conn: Connection)
         # Load target objects in batch
         target_table: Table = target_type.__table__
         target_pk = list(target_table.primary_key.columns)[0]
-        query = sa_select(target_table).where(target_pk.in_(fk_values))
-        result = conn.execute(query)
-        keys = tuple(result.keys())
-        build = _row_builder(target_type, keys)
-        pk_position = keys.index(target_pk.name)
-        targets_by_pk: dict[Any, Any] = {row[pk_position]: build(row) for row in result}
+        targets_by_pk: dict[Any, Any] = {}
+        for condition in _in_batches(target_pk, list(fk_values)):
+            result = conn.execute(sa_select(target_table).where(condition))
+            keys = tuple(result.keys())
+            build = _row_builder(target_type, keys)
+            pk_position = keys.index(target_pk.name)
+            targets_by_pk.update((row[pk_position], build(row)) for row in result)
 
         # Assign to objects
         for obj in objects:
@@ -1230,7 +1266,6 @@ def _load_one_to_many(  # noqa: PLR0913  # relationship loading needs all contex
     *,
     child_type: Any,
     parent_table: Table,
-    parent_pks: list[Any],
     pk_to_parents: dict[Any, list[Any]],
     order_by: str | None = None,
     back_populates: str | None = None,
@@ -1247,16 +1282,17 @@ def _load_one_to_many(  # noqa: PLR0913  # relationship loading needs all contex
         )
         raise TypeError(msg)
 
-    query = sa_select(child_table).where(fk_col.in_(parent_pks))
+    query = sa_select(child_table)
     if order_by is not None and order_by in child_table.c:
         query = query.order_by(child_table.c[order_by])
-    result = conn.execute(query)
-    keys = tuple(result.keys())
-    build = _row_builder(child_type, keys)
-    fk_position = keys.index(fk_col.name)
     children_by_fk: dict[Any, list[Any]] = {}
-    for row in result:
-        children_by_fk.setdefault(row[fk_position], []).append(build(row))
+    for condition in _in_batches(fk_col, list(pk_to_parents)):
+        result = conn.execute(query.where(condition))
+        keys = tuple(result.keys())
+        build = _row_builder(child_type, keys)
+        fk_position = keys.index(fk_col.name)
+        for row in result:
+            children_by_fk.setdefault(row[fk_position], []).append(build(row))
 
     for pk_val, parent_list in pk_to_parents.items():
         children = children_by_fk.get(pk_val, [])
@@ -1275,7 +1311,6 @@ def _load_many_to_many(  # noqa: PLR0913  # relationship loading needs all conte
     target_type: Any,
     link_model: Any,
     parent_table: Table,
-    parent_pks: list[Any],
     pk_to_parents: dict[Any, list[Any]],
     order_by: str | None = None,
 ) -> None:
@@ -1299,14 +1334,12 @@ def _load_many_to_many(  # noqa: PLR0913  # relationship loading needs all conte
     target_pk = target_pk_cols[0]
 
     # SELECT link.source_fk, target.* FROM link JOIN target ON link.target_fk = target.pk
-    # WHERE link.source_fk IN (parent_pks)
+    # WHERE link.source_fk IN (parent pks)
     labeled_source_fk = source_fk_col.label("__link_source_fk__")
     target_labeled = [c.label(f"__target__{c.name}") for c in target_table.columns]
 
-    query = (
-        sa_select(labeled_source_fk, *target_labeled)
-        .select_from(link_table.join(target_table, target_fk_col == target_pk))
-        .where(source_fk_col.in_(parent_pks))
+    query = sa_select(labeled_source_fk, *target_labeled).select_from(
+        link_table.join(target_table, target_fk_col == target_pk)
     )
     if order_by is not None and order_by in target_table.c:
         query = query.order_by(target_table.c[order_by])
@@ -1315,13 +1348,14 @@ def _load_many_to_many(  # noqa: PLR0913  # relationship loading needs all conte
     target_pk_name = target_pk.name
     target_cache: dict[Any, Any] = {}
     targets_by_source: dict[Any, list[Any]] = {}
-    for row_dict in _row_dicts(conn.execute(query)):
-        source_fk_val = row_dict["__link_source_fk__"]
-        target_data = _extract_prefixed(row_dict, "__target__")
-        pk_val = target_data.get(target_pk_name)
-        if pk_val not in target_cache:
-            target_cache[pk_val] = _fast_construct(target_type, target_data)
-        targets_by_source.setdefault(source_fk_val, []).append(target_cache[pk_val])
+    for condition in _in_batches(source_fk_col, list(pk_to_parents)):
+        for row_dict in _row_dicts(conn.execute(query.where(condition))):
+            source_fk_val = row_dict["__link_source_fk__"]
+            target_data = _extract_prefixed(row_dict, "__target__")
+            pk_val = target_data.get(target_pk_name)
+            if pk_val not in target_cache:
+                target_cache[pk_val] = _fast_construct(target_type, target_data)
+            targets_by_source.setdefault(source_fk_val, []).append(target_cache[pk_val])
 
     for pk_val, parent_list in pk_to_parents.items():
         targets = targets_by_source.get(pk_val, [])
@@ -1334,6 +1368,23 @@ def _load_many_to_many(  # noqa: PLR0913  # relationship loading needs all conte
 # ---------------------------------------------------------------------------
 
 _BUILDING: set[str] = set()
+
+
+def _class_body_annotations(namespace: dict[str, Any]) -> dict[str, Any]:
+    """Return the annotations of a class body before the class exists.
+
+    CPython 3.14 (PEP 649) puts a lazy annotate function into the namespace instead of ``__annotations__``.
+    ``Format.FORWARDREF`` evaluates it like an eager class body but keeps undefined names as forward references.
+    The metaclass stores the result as ``__annotations__``, which the builders read, merge and extend.
+    """
+    annotations: dict[str, Any] = namespace.get("__annotations__", {})
+    if sys.version_info >= (3, 14) and "__annotations__" not in namespace:
+        import annotationlib
+
+        annotate = annotationlib.get_annotate_from_class_namespace(namespace)
+        if annotate is not None:
+            annotations = annotationlib.call_annotate_function(annotate, annotationlib.Format.FORWARDREF)
+    return annotations
 
 
 @dataclass_transform(kw_only_default=True, field_specifiers=(Field, Relationship))
@@ -1362,6 +1413,8 @@ class SQLDataclassMeta(type):
             if getattr(base, "__sqlmodel_is_basemodel__", False):
                 msg = f"{name} cannot inherit from both SQLDataclass and SQLModel. Use composition instead."
                 raise TypeError(msg)
+
+        namespace["__annotations__"] = _class_body_annotations(namespace)
 
         # Single-table inheritance: auto-detect if parent has __discriminator__
         sti_parent = _find_sti_parent(bases)
@@ -2058,7 +2111,8 @@ def _polymorphic_load(conn: Connection, query: Any, cls: type[_T]) -> list[_T]:
     result = conn.execute(query)
     keys = tuple(result.keys())
     sti_position = keys.index(sti_column) if sti_column in keys else None
-    builders = {target_cls: _row_builder(target_cls, keys) for target_cls in {cls, *sti_registry.values()}}
+    target_classes: set[type] = {cls, *sti_registry.values()}
+    builders = {target_cls: _row_builder(target_cls, keys) for target_cls in target_classes}
     results: list[_T] = []
     for row in result:
         target_cls = cls if sti_position is None else sti_registry.get(row[sti_position], cls)
@@ -2341,7 +2395,8 @@ def _jti_delete(klass: Any, conn: Connection, where: Any) -> int:
 
     # Delete in reverse order: leaf → ... → root (respects FK constraints)
     for table in reversed(all_tables):
-        conn.execute(sa_delete(table).where(table.c[pk_name].in_(pk_values)))
+        for condition in _in_batches(table.c[pk_name], pk_values):
+            conn.execute(sa_delete(table).where(condition))
     return len(pk_values)
 
 
