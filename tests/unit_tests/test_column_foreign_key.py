@@ -48,7 +48,6 @@ def test_column_foreign_key_targets_the_given_column() -> None:
     # --- Assert ---
     assert len(foreign_keys) == 1
     assert foreign_keys[0].column is CfkTeam.__table__.c.id
-    assert CfkHero.__fk_map__["cfk_teams"] is CfkHero.__table__.c.team_id
 
 
 def test_relationship_resolves_through_column_foreign_key(connection: Connection) -> None:

@@ -756,21 +756,6 @@ def _build_table(  # noqa: PLR0913  # internal builder, clarity over arg count
     return Table(tablename, target_metadata, *columns, *extra_args, **table_kwargs)
 
 
-def _fk_map(columns: Iterable[Column[Any]]) -> dict[str, Column[Any]]:
-    """Map each referenced table's ``fullname`` to the local FK column, for fast lookups.
-
-    FK targets that do not exist yet (forward refs) are left out; callers then use the slow path.
-    """
-    fk_map: dict[str, Column[Any]] = {}
-    for col in columns:
-        for fk in col.foreign_keys:
-            try:
-                fk_map[fk.column.table.fullname] = col
-            except Exception:
-                pass  # target table not yet created, will use slow path
-    return fk_map
-
-
 # ---------------------------------------------------------------------------
 # Relationship query builder and hydration
 # ---------------------------------------------------------------------------
@@ -1816,7 +1801,6 @@ def _build_sti_child(  # noqa: PLR0913, PLR0915  # single-table inheritance setu
     dc_cls.metadata = getattr(parent, "metadata", MetaData())
     dc_cls.c = parent.__table__.c
     mapped_columns = [column for column in parent_table.columns if column.name in dc_cls.__pydantic_fields__]
-    dc_cls.__fk_map__ = _fk_map(mapped_columns)
     dc_cls.__table_col_names__ = frozenset(column.name for column in mapped_columns)
 
     # Register subtype for polymorphic loading
@@ -2123,15 +2107,6 @@ def _build_jti_child(  # noqa: PLR0912, PLR0913, PLR0915  # joined-table inherit
     dc_cls.metadata = target_metadata
     dc_cls.c = _MergedColumns(child_table, ancestor_tables)
 
-    # Pre-compute FK map
-    fk_map: dict[str, Column[Any]] = {}
-    for col in child_table.columns:
-        for fk in col.foreign_keys:
-            try:
-                fk_map[fk.column.table.fullname] = col
-            except Exception:
-                pass
-    dc_cls.__fk_map__ = fk_map
     dc_cls.__table_col_names__ = frozenset(
         column.name for table in (*ancestor_tables, child_table) for column in table.columns
     )
@@ -2229,7 +2204,6 @@ def _build_sqldataclass(  # noqa: PLR0913, PLR0915  # metaclass builder is inher
         dc_cls.__tablename__ = tablename
         dc_cls.metadata = target_metadata
         dc_cls.c = sa_table.c
-        dc_cls.__fk_map__ = _fk_map(sa_table.columns)
         dc_cls.__table_col_names__ = frozenset(c.name for c in sa_table.columns)
         dc_cls.__server_managed_columns__ = frozenset(server_managed_fields)
         _attach_convenience_methods(dc_cls)
@@ -2346,19 +2320,22 @@ def _insert_relationships(instance: Any, conn: Connection) -> None:
     """Cascade-insert many-to-one and polymorphic-FK relationships before the parent INSERT.
 
     For each many-to-one relationship field that holds a non-None value whose
-    PK is not yet set, insert the related object and copy its PK into the
-    FK column on the parent instance. Polymorphic-FK relationships use the
+    PK is not yet set, insert the related object; then copy the column the
+    relationship's FK references into that FK column on the parent instance. Polymorphic-FK relationships use the
     instance's discriminator to choose which local FK column to populate; the
     other FK columns in the polymorphic_fks mapping are nulled out.
     """
-    rels: dict[str, _ResolvedRelationship] = getattr(type(instance), "__relationships__", {})
-    fk_map: dict[str, Column[Any]] = getattr(type(instance), "__fk_map__", {})
+    _insert_relationships_of_type(type(instance), [instance], conn)
 
-    for rel in rels.values():
+
+def _insert_relationships_of_type(object_type: Any, objects: Sequence[Any], conn: Connection) -> None:
+    """Run ``_insert_relationships`` for *objects*, all of *object_type*, finding each foreign key once."""
+    for rel in getattr(object_type, "__relationships__", {}).values():
         if rel.kind == "many_to_one":
-            _insert_many_to_one_relationship(instance, rel, fk_map, conn)
+            _insert_many_to_one_relationship(object_type, objects, rel, conn)
         elif rel.kind == "polymorphic_fk":
-            _insert_polymorphic_fk_relationship(instance, rel, conn)
+            for instance in objects:
+                _insert_polymorphic_fk_relationship(instance, rel, conn)
 
 
 def _has_unset_primary_key(instance: Any) -> bool:
@@ -2391,35 +2368,31 @@ def _insert_many_relationships(klass: Any, objects: Sequence[Any], conn: Connect
                 unset_targets_by_class.setdefault(type(target), {})[id(target)] = target
     for target_class, targets in unset_targets_by_class.items():
         target_class.insert_many(conn, objects=list(targets.values()), returning=True)
+    objects_by_type: dict[Any, list[Any]] = {}
     for domain_object in objects:
-        _insert_relationships(domain_object, conn)
+        objects_by_type.setdefault(type(domain_object), []).append(domain_object)
+    for object_type, objects_of_type in objects_by_type.items():
+        _insert_relationships_of_type(object_type, objects_of_type, conn)
 
 
 def _insert_many_to_one_relationship(
-    instance: Any,
-    rel: _ResolvedRelationship,
-    fk_map: dict[str, Column[Any]],
-    conn: Connection,
+    object_type: Any, objects: Sequence[Any], rel: _ResolvedRelationship, conn: Connection
 ) -> None:
-    related = getattr(instance, rel.field_name, None)
-    if related is None:
-        return
-
-    target_table = getattr(type(related), "__table__", None)
+    """Insert the unsaved targets of *rel* and copy the column its foreign key references into each object."""
+    _ensure_resolved(rel)
+    target_table = getattr(rel.target_types[0], "__table__", None)
     if target_table is None:
         return
-    pk_cols = [col.name for col in target_table.primary_key.columns]
-    if len(pk_cols) != 1:
+    foreign_key = _scalar_relationship_foreign_key(object_type.__table__, target_table, rel)
+    if foreign_key is None:
         return
-    pk_name = pk_cols[0]
-
-    pk_value = getattr(related, pk_name, None)
-    if pk_value is None:
-        related.insert(conn)
-        pk_value = getattr(related, pk_name)
-    fk_col = fk_map.get(target_table.fullname)
-    if fk_col is not None:
-        object.__setattr__(instance, fk_col.name, pk_value)
+    for instance in objects:
+        related = getattr(instance, rel.field_name, None)
+        if related is None:
+            continue
+        if _has_unset_primary_key(related):
+            related.insert(conn)
+        object.__setattr__(instance, foreign_key.parent.name, getattr(related, foreign_key.column.name))
 
 
 def _insert_polymorphic_fk_relationship(

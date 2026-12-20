@@ -14,6 +14,14 @@ All notable changes to SQLDataclass will be documented in this file.
   the target; when several remain, loading raises `TypeError` instead of
   guessing.
 
+- **`insert()` and `insert_many()` store two many-to-one relationships to
+  the same table in their own foreign keys**: both wrote their target's key
+  into the same column, so `team_id` got the former team and
+  `former_team_id` stayed `NULL`. The column is now chosen like on loading.
+  A target that is a joined-table child of the declared class (a `ProTeam`
+  assigned to `hero.team`) now gets its key stored too; before, `team_id`
+  stayed `NULL`.
+
 - **`insert_many()` keeps many-to-one relationships** — it ignored them, so
   `Hero.insert_many(objects=[Hero(name="Thor", team=avengers)])` stored the
   hero without `team_id`, even when the team was already stored. It now

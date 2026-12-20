@@ -30,7 +30,7 @@ from typing import (
 
 import pydantic
 from pydantic import ConfigDict, model_validator
-from sqlalchemy import Column, MetaData, Table
+from sqlalchemy import MetaData, Table
 from sqlalchemy.engine import Engine
 
 from sqldataclass.cy_function_helper import CyFunctionDetector
@@ -176,16 +176,6 @@ class SQLModel(pydantic.BaseModel):
         cls.metadata = target_metadata
         cls.c = sa_table.c
         cls.__relationships__ = resolved_rels
-
-        # Pre-compute FK map
-        fk_map: dict[str, Column[Any]] = {}
-        for col in sa_table.columns:
-            for fk in col.foreign_keys:
-                try:
-                    fk_map[fk.column.table.fullname] = col
-                except Exception:
-                    pass
-        cls.__fk_map__ = fk_map  # type: ignore[attr-defined]  # FK lookup map stored dynamically on table classes
 
         _attach_convenience_methods(cls)
         _MODEL_REGISTRY[sa_table.fullname] = cls

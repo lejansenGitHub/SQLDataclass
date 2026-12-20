@@ -1,4 +1,4 @@
-"""Two many-to-one relationships to the same table each load through their own foreign key."""
+"""Two many-to-one relationships to the same table each load and insert through their own foreign key."""
 
 from __future__ import annotations
 
@@ -119,3 +119,41 @@ def test_unnamed_relationship_with_two_foreign_keys_and_no_id_column_raises(conn
     # --- Act / Assert ---
     with pytest.raises(TypeError, match="cannot choose between the foreign keys home_team_reference"):
         SameTargetAmbiguousHero.load_all(conn)
+
+
+def test_insert_stores_each_relationship_in_its_own_foreign_key(conn: Connection) -> None:
+    # --- Arrange ---
+    club = SameTargetClub(
+        name="c", league=SameTargetLeague(name="third"), former_league=SameTargetLeague(name="fourth")
+    )
+
+    # --- Act ---
+    club.insert(conn)
+
+    # --- Assert ---
+    stored = SameTargetClub.load_one(conn, where=SameTargetClub.c.name == "c")
+    assert stored is not None
+    assert (stored.league, stored.former_league) == (
+        SameTargetLeague(id=3, name="third"),
+        SameTargetLeague(id=4, name="fourth"),
+    )
+
+
+def test_insert_many_stores_each_relationship_in_its_own_foreign_key(conn: Connection) -> None:
+    # --- Arrange ---
+    first = SameTargetLeague.load_one(conn, where=SameTargetLeague.c.id == 1)
+    clubs = [
+        SameTargetClub(name="c", league=first, former_league=SameTargetLeague(name="third")),
+        SameTargetClub(name="d", league=SameTargetLeague(name="fourth"), former_league=first),
+    ]
+
+    # --- Act ---
+    SameTargetClub.insert_many(conn, objects=clubs)
+
+    # --- Assert ---
+    stored = SameTargetClub.load_all(conn, where=SameTargetClub.c.name.in_(["c", "d"]), order_by=SameTargetClub.c.id)
+    assert [
+        (club.league.name, club.former_league.name)
+        for club in stored
+        if club.league is not None and club.former_league is not None
+    ] == [("first", "third"), ("fourth", "first")]
