@@ -168,7 +168,7 @@ class SQLModel(pydantic.BaseModel):
         )
 
         # Resolve relationships
-        resolved_rels = _resolve_relationships(cls, resolved, namespace)
+        resolved_rels = _resolve_relationships(cls, resolved, namespace, source_table=sa_table)
 
         # Attach SA artifacts
         cls.__table__ = sa_table
