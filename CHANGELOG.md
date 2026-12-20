@@ -14,6 +14,14 @@ All notable changes to SQLDataclass will be documented in this file.
   version. SQLite, 100k × 20, pydantic-core 2.50.5: building the objects
   3,837 → 1,293 ns/row; `load_all` 6,281 → 3,742 ns/row.
 
+- **Relationship loading works for any number of parents** — one-to-many,
+  many-to-many and many-to-one chain loading bound every parent id as its own
+  parameter of one `IN (...)` list, and so did deleting joined-table
+  inheritance children. `load_all` over 100,000 heroes with a many-to-many
+  relationship failed on Postgres with "number of parameters must be between
+  0 and 65535"; SQLite raised "too many SQL variables" above its limit (999
+  before 3.32, 32,766 after). The ids now go in batches of 999.
+
 - **Models build their tables on Python 3.14** — on CPython 3.14 a model module
   without `from __future__ import annotations` produced a table without
   columns: `select()` rendered `SELECT  FROM hero`, `create_all` failed on
