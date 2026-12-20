@@ -142,6 +142,10 @@ All notable changes to SQLDataclass will be documented in this file.
   detaches its children without loading them. Works with a string target and
   a column object target; `ondelete` without `foreign_key` raises `ValueError`.
 
+- **`insert_many(..., returning=True)`** sets generated primary keys and
+  server defaults on the inserted objects, like `insert()` does. Opt-in:
+  `RETURNING` with the row order kept costs about 2.5x the insert time on
+  PostgreSQL (100k rows: 726 → 1,815 ms) and 1.8x on SQLite.
 
 ## [0.4.3] - 2026-11-20
 

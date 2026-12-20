@@ -116,6 +116,7 @@ from sqldataclass.versioning import (
 from sqldataclass.write import flatten_for_table as _flatten_for_table
 from sqldataclass.write import insert_if_absent_returning as _insert_if_absent_returning
 from sqldataclass.write import insert_many as _insert_many
+from sqldataclass.write import insert_many_returning as _insert_many_returning
 from sqldataclass.write import upsert_row_returning as _upsert_row_returning
 
 _T = TypeVar("_T")
@@ -2657,21 +2658,34 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
         _populate_scalar_chains([result], conn, _depth=0)
         return result
 
-    def _model_insert_many(klass: Any, conn: Connection | None = None, objects: Sequence[Any] | None = None) -> None:
-        """Bulk-insert multiple instances."""
+    def _model_insert_many(
+        klass: Any,
+        conn: Connection | None = None,
+        objects: Sequence[Any] | None = None,
+        *,
+        returning: bool = False,
+    ) -> None:
+        """Bulk-insert multiple instances.
+
+        ``returning=True`` sets generated values (primary keys, server defaults) on the instances; it costs
+        about 2.5x the insert time on PostgreSQL, so it is opt-in. Joined-table children always get them.
+        """
         if objects is None:
             objects = []
         if not objects:
             return
         if conn is None:
             with _get_engine(klass).begin() as auto_conn:
-                _model_insert_many(klass, auto_conn, objects=objects)
+                _model_insert_many(klass, auto_conn, objects=objects, returning=returning)
                 return
         if getattr(klass, "__sqldataclass_is_jti_child__", False):
             _jti_insert_many(klass, objects, conn)
             return
         rows = [_insert_values(obj) for obj in objects]
-        _insert_many(conn, klass, rows)
+        if returning:
+            _insert_many_returning(conn, klass, objects, rows)
+        else:
+            _insert_many(conn, klass, rows)
 
     def _model_insert(self: Any, conn: Connection | None = None) -> None:
         """Insert this instance into the database.
@@ -3066,7 +3080,9 @@ class SQLDataclass(metaclass=SQLDataclassMeta):
         def load_one(cls, conn: Connection | None = None, where: Any = None) -> Self | None: ...
 
         @classmethod
-        def insert_many(cls, conn: Connection | None = None, objects: Sequence[Self] | None = None) -> None: ...
+        def insert_many(
+            cls, conn: Connection | None = None, objects: Sequence[Self] | None = None, *, returning: bool = False
+        ) -> None: ...
 
         @classmethod
         def update(cls, values: dict[str, Any], conn: Connection | None = None, where: Any = None) -> int: ...

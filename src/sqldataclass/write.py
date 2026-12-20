@@ -31,6 +31,28 @@ def insert_many(conn: Connection, table_class: type, rows: Sequence[dict[str, An
         conn.execute(statement, list(run))
 
 
+def insert_many_returning(
+    conn: Connection,
+    table_class: type,
+    domain_objects: Sequence[Any],
+    rows: Sequence[dict[str, Any]],
+) -> None:
+    """Insert *rows* like ``insert_many``, then set every value the database returned on the matching domain object.
+
+    ``RETURNING`` with ``sort_by_parameter_order`` pairs each returned row with its input row; it costs about
+    2.5x the insert time on PostgreSQL, so callers opt in.
+    """
+    target_table = table(table_class)
+    statement = insert(target_table).returning(target_table, sort_by_parameter_order=True)
+    for _, run in groupby(zip(domain_objects, rows, strict=True), key=lambda pair: pair[1].keys()):
+        run_objects, run_rows = zip(*run, strict=True)
+        result = conn.execute(statement, list(run_rows))
+        for domain_object, returned_row in zip(run_objects, result.mappings(), strict=True):
+            for column_name, value in returned_row.items():
+                if hasattr(domain_object, column_name):
+                    object.__setattr__(domain_object, column_name, value)
+
+
 def upsert_row(
     conn: Connection,
     table_class: type,
