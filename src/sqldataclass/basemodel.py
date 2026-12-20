@@ -291,6 +291,8 @@ class SQLModel(pydantic.BaseModel):
             cls.__sqldataclass_engine__ = engine  # type: ignore[attr-defined]  # per-model engine stored dynamically
 
     if TYPE_CHECKING:
+        from collections.abc import Set as AbstractSet
+
         from sqlalchemy.engine import Connection
 
         __table__: ClassVar[Table]
@@ -315,10 +317,17 @@ class SQLModel(pydantic.BaseModel):
             offset: int | None = None,
             *,
             stream: bool = False,
+            relationships: AbstractSet[str] | None = None,
         ) -> list[Self]: ...
 
         @classmethod
-        def load_one(cls, conn: Connection | None = None, where: Any = None) -> Self | None: ...
+        def load_one(
+            cls,
+            conn: Connection | None = None,
+            where: Any = None,
+            *,
+            relationships: AbstractSet[str] | None = None,
+        ) -> Self | None: ...
 
         @classmethod
         def insert_many(

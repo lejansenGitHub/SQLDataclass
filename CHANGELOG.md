@@ -187,6 +187,22 @@ All notable changes to SQLDataclass will be documented in this file.
   cursors only in a transaction, so `stream=True` on an autocommit
   connection raises. Other databases keep the client-side cursor.
 
+- **`load_all(..., relationships={...})`** and `load_one(...,
+  relationships={...})` load only the named relationship fields of the
+  loaded class; `relationships=set()` loads none, the default `None` loads
+  all as before. Skipped fields keep their declared default (`None` for a
+  plain `Relationship()`, collections included) and cost no join or query;
+  foreign key columns such as `team_id` still load. Loaded targets load
+  their own relationships as before. An unknown name raises `ValueError`, so
+  does skipping a relationship without a default (a discriminated union).
+  A skipped `JoinType.INNER` relationship is not joined, so it no longer
+  filters rows: the same rows for a NOT NULL foreign key with a constraint,
+  but with a nullable one, rows without a target now appear. PostgreSQL,
+  100k heroes with a team (100 teams, each with a league) and one power
+  each, `load_all`: all relationships 1,477 → 1,488 ms (noise), retained
+  1,238 and peak 1,500 B/row (unchanged); `relationships={"team"}` 418 ms;
+  `relationships=set()` 287 ms, retained 981 and peak 989 B/row.
+
 ### Changed
 
 - **Faster loading through many-to-one relationships.** `load_all` and
