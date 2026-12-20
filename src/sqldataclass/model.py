@@ -1076,21 +1076,52 @@ def _find_active_variant(variants: list[Any], discriminator: str, disc_value: An
     return None
 
 
-def _hydrate_many_to_one(row: Sequence[Any], columns: _PrefixedColumns, rel: _ResolvedRelationship) -> Any:
-    """Hydrate a simple many-to-one relationship field."""
+def _hydrate_many_to_one(
+    row: Sequence[Any],
+    columns: _PrefixedColumns,
+    rel: _ResolvedRelationship,
+    targets_by_class: dict[type, dict[Any, Any]],
+) -> Any:
+    """Hydrate a simple many-to-one relationship field, building each target once per primary key.
+
+    Adds new targets to *targets_by_class* (per class, keyed by primary key: the value itself for a
+    single column, so no key object per row, else a tuple), so the rows of one load share them.
+    A NULL primary key means the outer join found no target. A target without a primary key has nothing to
+    share by and is built per row.
+    """
     target_type = rel.target_types[0]
     if not hasattr(target_type, "__table__"):
         return None
     target_table: Table = target_type.__table__
     prefix = f"__{rel.field_name}__{target_table.name}__"
-    nested = columns.extract(row, prefix)
-    if nested and any(v is not None for v in nested.values()):
-        return _fast_construct(target_type, nested)
-    return None
+    primary_key_columns = target_table.primary_key.columns
+    if not primary_key_columns:
+        nested = columns.extract(row, prefix)
+        return _fast_construct(target_type, nested) if any(value is not None for value in nested.values()) else None
+    positions = columns.positions(prefix)
+    primary_key_values = [row[positions[column.name]] for column in primary_key_columns]
+    if primary_key_values[0] is None:
+        return None
+    primary_key = primary_key_values[0] if len(primary_key_values) == 1 else tuple(primary_key_values)
+    targets = targets_by_class.get(target_type)
+    if targets is None:
+        targets = targets_by_class[target_type] = {}
+    target = targets.get(primary_key)
+    if target is None:
+        target = targets[primary_key] = _fast_construct(target_type, columns.extract(row, prefix))
+    return target
 
 
-def _hydrate_row(cls: Any, row: Sequence[Any], columns: _PrefixedColumns) -> Any:
-    """Hydrate a flat row (with labeled *columns*) into a nested model instance."""
+def _hydrate_row(
+    cls: Any,
+    row: Sequence[Any],
+    columns: _PrefixedColumns,
+    targets_by_class: dict[type, dict[Any, Any]],
+) -> Any:
+    """Hydrate a flat row (with labeled *columns*) into a nested model instance.
+
+    *targets_by_class* holds the many-to-one targets built so far in this load; new ones are added to it.
+    """
     relationships: dict[str, _ResolvedRelationship] = cls.__relationships__
 
     base_data = columns.extract(row, "__base__")
@@ -1103,7 +1134,7 @@ def _hydrate_row(cls: Any, row: Sequence[Any], columns: _PrefixedColumns) -> Any
         elif rel.kind == "polymorphic_fk":
             base_data[field_name] = _hydrate_polymorphic_fk(row, columns, base_data, rel)
         else:
-            base_data[field_name] = _hydrate_many_to_one(row, columns, rel)
+            base_data[field_name] = _hydrate_many_to_one(row, columns, rel, targets_by_class)
 
     return _fast_construct(cls, base_data)
 
@@ -1380,7 +1411,8 @@ def _populate_scalar_chains(objects: list[Any], conn: Connection, *, _depth: int
 
     Only handles many-to-one chains (Hero → team → league). Does NOT trigger
     collection (one-to-many, many-to-many) loading on nested objects — that
-    would be an expensive N+1 pattern for unrelated relationships.
+    would be an expensive N+1 pattern for unrelated relationships. A target
+    shared by several objects goes down the chain once.
     """
     if _depth > _MAX_RELATIONSHIP_DEPTH:
         return
@@ -1407,7 +1439,7 @@ def _populate_scalar_chains(objects: list[Any], conn: Connection, *, _depth: int
                 _reload_scalar_relationships(instances, cls, conn)
                 nested_values = [getattr(inst, fname, None) for inst in instances]
 
-            nested = [v for v in nested_values if v is not None]
+            nested = list({id(value): value for value in nested_values if value is not None}.values())
             if nested:
                 _populate_scalar_chains(nested, conn, _depth=_depth + 1)
 
@@ -2642,7 +2674,8 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
             query = _apply_pagination(_build_joined_query(klass, where=where, order_by=order_by))
             with _execute_load(conn, query, stream=stream) as result:
                 columns = _PrefixedColumns(result.keys())
-                results = [_hydrate_row(klass, row, columns) for row in result]
+                targets_by_class: dict[type, dict[Any, Any]] = {}
+                results = [_hydrate_row(klass, row, columns, targets_by_class) for row in result]
         elif rels:
             query = sa_select(klass.__table__)
             if where is not None:
@@ -2702,7 +2735,7 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
             row = joined_result.one_or_none()
             if row is None:
                 return None
-            result = _hydrate_row(klass, row, columns)
+            result = _hydrate_row(klass, row, columns, {})
         elif rels:
             query = sa_select(klass.__table__)
             if where is not None:

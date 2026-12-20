@@ -197,6 +197,17 @@ All notable changes to SQLDataclass will be documented in this file.
   heroes with a team, 20 columns each: `load_all` 862 → 637 ms (100 teams)
   and 925 → 691 ms (a team per hero); retained and peak memory unchanged.
 
+- **One load shares many-to-one targets by primary key.** `load_all` built
+  a new target per row, so 100k heroes in 100 teams gave 100k `Team`
+  objects. Within one `load_all` or `load_one` call, rows pointing at the
+  same target (same class and primary key, also through different
+  relationships) now get the same object, as many-to-many targets already
+  did: mutating `hero_1.team.name` shows on `hero_2.team`. Separate calls
+  still build separate objects. PostgreSQL, 100k heroes in 100 teams, 20
+  columns each: `load_all` 640 → 423 ms, retained 1,631 → 973 B/row. With a
+  team per hero nothing can be shared: `load_all` stays at 709 ms, peak
+  2,021 → 2,140 B/row.
+
 ## [0.4.3] - 2026-11-20
 
 ### Changed
