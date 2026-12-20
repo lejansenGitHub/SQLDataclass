@@ -2,7 +2,7 @@
 
 All notable changes to SQLDataclass will be documented in this file.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-20
 
 ### Fixed
 
