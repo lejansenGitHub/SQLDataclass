@@ -133,6 +133,48 @@ class TestInsertMany:
         assert results[202].value is None
 
 
+def test_insert_many_keeps_a_value_only_a_later_row_carries(connection: Connection) -> None:
+    """A column missing from the first row is still written for the rows that carry it."""
+    insert_many(connection, Item, [{"id": 1, "name": "first"}, {"id": 2, "name": "second", "value": 2.5}])
+
+    rows = connection.execute(Item.__table__.select().order_by(Item.__table__.c.id)).fetchall()
+
+    # --- Assert ---
+    assert [tuple(row) for row in rows] == [(1, "first", None), (2, "second", 2.5)]
+
+
+def test_insert_many_accepts_a_row_without_a_column_the_first_row_carries(connection: Connection) -> None:
+    """A later row may leave out a column the first row carries."""
+    insert_many(connection, Item, [{"id": 1, "name": "first", "value": 1.5}, {"id": 2, "name": "second"}])
+
+    rows = connection.execute(Item.__table__.select().order_by(Item.__table__.c.id)).fetchall()
+
+    # --- Assert ---
+    assert [tuple(row) for row in rows] == [(1, "first", 1.5), (2, "second", None)]
+
+
+def test_model_insert_many_mixes_explicit_values_and_server_defaults_in_input_order(connection: Connection) -> None:
+    """Explicit PKs and server-default values written per row; rows go in input order."""
+
+    class Hero(SQLDataclass, table=True):
+        __tablename__ = "insert_many_mixed_heroes"
+        id: int | None = Field(default=None, primary_key=True)
+        name: str = ""
+        status: str | None = Field(default=None, server_default="new")
+
+    Hero.__table__.create(connection)  # type: ignore[attr-defined]  # __table__ is set dynamically by metaclass
+
+    Hero.insert_many(
+        connection,
+        objects=[Hero(name="a"), Hero(id=100, name="b", status="approved"), Hero(name="c")],
+    )
+
+    rows = connection.exec_driver_sql("SELECT id, name, status FROM insert_many_mixed_heroes ORDER BY id").fetchall()
+
+    # --- Assert ---
+    assert rows == [(1, "a", "new"), (100, "b", "approved"), (101, "c", "new")]
+
+
 # ---------------------------------------------------------------------------
 # flatten_for_table — domain model helpers
 # ---------------------------------------------------------------------------

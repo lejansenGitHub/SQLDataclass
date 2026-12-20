@@ -1,12 +1,15 @@
 """Tests for single-table inheritance — v0.1.1 redesigned."""
 
-from typing import Any
+from collections.abc import Generator
+from typing import Annotated, Any
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import Text, create_engine, select, text
+from sqlalchemy.engine import Connection
+from sqlalchemy.exc import IntegrityError
 
 import sqldataclass.model as _model
-from sqldataclass import Field, SQLDataclass
+from sqldataclass import Field, Relationship, SQLDataclass
 
 
 class InhVehicle(SQLDataclass, table=True):
@@ -124,3 +127,139 @@ class TestSingleTableInheritance:
 
         trucks = InhTruck.load_all(limit=10)
         assert len(trucks) == 3
+
+
+# ---------------------------------------------------------------------------
+# STI child columns are built like the columns of a plain table
+# ---------------------------------------------------------------------------
+
+
+class StiOwner(SQLDataclass, table=True):
+    __tablename__ = "sti_owner"
+    id: int | None = Field(default=None, primary_key=True)
+    name: str = ""
+
+
+class StiVehicle(SQLDataclass, table=True):
+    __tablename__ = "sti_vehicle"
+    __discriminator__ = "type"
+    id: int | None = Field(default=None, primary_key=True)
+    type: str = ""
+    name: str = Field(default="", unique=True)
+
+
+class StiCar(StiVehicle):
+    """Field options on child columns."""
+
+    vin: str | None = Field(default=None, unique=True, index=True)
+    registered_owner_id: int | None = Field(default=None, foreign_key="sti_owner.id")
+    notes: str | None = Field(default=None, sa_type=Text)
+    registered: str | None = Field(default=None, server_default=text("'never'"))
+    display_label: str = Field(default="", column=False)
+    audited: str | None = Field(default=None, server_managed=True)
+
+
+class StiVan(StiVehicle):
+    """A string annotation (as under ``from __future__ import annotations``) and an ``Annotated`` hint."""
+
+    doors: "int | None" = None
+    seats: Annotated[int | None, "metadata"] = None
+
+
+class StiBus(StiVehicle):
+    specs: dict[str, int] | None = None
+
+
+class StiDriver(SQLDataclass, table=True):
+    __tablename__ = "sti_driver"
+    id: int | None = Field(default=None, primary_key=True)
+    name: str = ""
+
+
+class StiTaxi(StiVehicle):
+    driver: StiDriver | None = Relationship()
+
+
+class StiTruck(StiVehicle):
+    payload: float | None = None
+
+
+@pytest.fixture
+def sti_conn() -> Generator[Connection]:
+    engine = create_engine("sqlite:///:memory:")
+    SQLDataclass.metadata.create_all(engine)
+    with engine.begin() as connection:
+        yield connection
+
+
+def test_sti_child_column_carries_field_options() -> None:
+    """unique, index, foreign_key, sa_type and server_default reach the shared table; column=False adds no column."""
+    columns = StiVehicle.__table__.c
+    assert columns.vin.unique is True
+    assert columns.vin.index is True
+    assert [foreign_key.target_fullname for foreign_key in columns.registered_owner_id.foreign_keys] == ["sti_owner.id"]
+    assert isinstance(columns.notes.type, Text)
+    assert columns.registered.server_default is not None
+    assert "display_label" not in columns
+
+
+def test_sti_child_unique_column_rejects_duplicate(sti_conn: Connection) -> None:
+    StiCar(name="first", vin="X1").insert(sti_conn)
+    with pytest.raises(IntegrityError, match="UNIQUE constraint failed: sti_vehicle.vin"):
+        StiCar(name="second", vin="X1").insert(sti_conn)
+
+
+def test_sti_child_server_default_and_non_column_field_on_insert(sti_conn: Connection) -> None:
+    StiCar(name="civic", display_label="shown only in Python").insert(sti_conn)
+    row = sti_conn.execute(select(StiVehicle.__table__).where(StiVehicle.__table__.c.name == "civic")).mappings().one()
+    assert row["registered"] == "never"
+    assert "display_label" not in row
+
+
+def test_sti_child_server_managed_column_not_written(sti_conn: Connection) -> None:
+    StiCar(name="civic", audited="from Python").insert(sti_conn)
+    assert sti_conn.execute(select(StiVehicle.__table__.c.audited)).scalar_one() is None
+    with pytest.raises(ValueError, match=r"columns \['audited'\] are server_managed=True"):
+        StiCar.update({"audited": "from Python"}, sti_conn)
+
+
+def test_sti_child_string_and_annotated_hints_get_columns(sti_conn: Connection) -> None:
+    StiVan(name="transit", doors=4, seats=9).insert(sti_conn)
+    van = StiVan.load_one(sti_conn)
+    assert van is not None
+    assert (van.doors, van.seats) == (4, 9)
+
+
+def test_sti_child_dict_value_written_by_insert_and_insert_many(sti_conn: Connection) -> None:
+    StiBus(name="citaro", specs={"hp": 300}).insert(sti_conn)
+    StiBus.insert_many(sti_conn, objects=[StiBus(name="urbino", specs={"hp": 250})])
+    rows = sti_conn.execute(select(StiVehicle.__table__.c.name, StiVehicle.__table__.c.specs)).all()
+    assert sorted(rows) == [("citaro", {"hp": 300}), ("urbino", {"hp": 250})]
+
+
+def test_sti_child_relationship_cascades_and_loads(sti_conn: Connection) -> None:
+    """A many-to-one on the child gets its implicit FK column, cascades on insert and loads back."""
+    StiTaxi(name="cab", driver=StiDriver(name="Ann")).insert(sti_conn)
+    taxi = StiTaxi.load_one(sti_conn)
+    assert taxi is not None
+    assert taxi.driver is not None
+    assert taxi.driver.name == "Ann"
+
+
+def test_sti_child_insert_many_sets_discriminator(sti_conn: Connection) -> None:
+    StiTruck.insert_many(sti_conn, objects=[StiTruck(name="actros"), StiTruck(name="tgx")])
+    assert sti_conn.execute(select(StiVehicle.__table__.c.type)).scalars().all() == ["stitruck", "stitruck"]
+    assert sorted(truck.name for truck in StiTruck.load_all(sti_conn)) == ["actros", "tgx"]
+
+
+def test_sti_child_upsert_sets_discriminator(sti_conn: Connection) -> None:
+    StiTruck(name="actros", payload=18.0).upsert(sti_conn, index_elements=["name"])
+    assert sti_conn.execute(select(StiVehicle.__table__.c.type)).scalar_one() == "stitruck"
+    assert [truck.name for truck in StiTruck.load_all(sti_conn)] == ["actros"]
+
+
+def test_sti_child_unmappable_type_raises_like_a_plain_table() -> None:
+    with pytest.raises(TypeError, match="Cannot map Python type"):
+
+        class StiBicycle(StiVehicle):
+            frame: object = None
