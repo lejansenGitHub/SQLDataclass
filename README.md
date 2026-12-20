@@ -178,7 +178,14 @@ page = Hero.load_all(order_by=Hero.c.name, limit=20, offset=40)  # rows 41-60
 heroes = Hero.load_all(relationships={"team"})  # the team still loads its own relationships
 heroes = Hero.load_all(relationships=set())     # only the hero rows; team_id still loads
 hero = Hero.load_one(where=Hero.c.id == 1, relationships=set())  # load_one takes it too
+
+# Large results on PostgreSQL: a server-side cursor, 10,000 rows buffered, instead of the whole result in C memory
+with engine.begin() as conn:  # PostgreSQL declares cursors only in a transaction; autocommit raises
+    heroes = Hero.load_all(conn, stream=True)
 ```
+
+`stream=True` lowers the peak memory (100k rows, 20 fields: 1,314 → 987 B/row) at the cost of a round trip per
+buffer refill, so it is opt-in. Other databases keep the client-side cursor.
 
 ### Explicit connections (when you need transaction control)
 
@@ -879,7 +886,7 @@ All methods accept an optional `conn` parameter. If omitted, a connection is aut
 |---|---|---|
 | `SQLDataclass.bind(engine)` | classmethod | Bind engine — makes `conn` optional everywhere |
 | `Model.select()` | classmethod | Build a `SELECT` query |
-| `Model.load_all(conn=, where=, order_by=, limit=, offset=, relationships=)` | classmethod | Load matching rows with relationships (all, or the named ones), pagination |
+| `Model.load_all(conn=, where=, order_by=, limit=, offset=, relationships=, stream=False)` | classmethod | Load matching rows with relationships (all, or the named ones), pagination; `stream=True` reads through a server-side cursor on PostgreSQL |
 | `Model.load_one(conn=, where=, relationships=)` | classmethod | Load one row or `None` |
 | `Model.insert_many(conn=, objects=, returning=False)` | classmethod | Bulk insert (batched for JTI); `returning=True` sets generated keys and server defaults on the objects, at about 2.5x the insert time on PostgreSQL |
 | `Model.update(values, conn=, where=)` | classmethod | Update matching rows, returns count |
@@ -898,7 +905,7 @@ For advanced use cases, the underlying bridge functions are also available:
 
 | Function | Description |
 |---|---|
-| `load_all(conn, query, cls)` | Execute query, construct instances inline |
+| `load_all(conn, query, cls, stream=False)` | Execute query, construct instances inline; `stream=True` as on `Model.load_all` |
 | `fetch_all(conn, query)` | Execute query, return `list[dict]` |
 | `fetch_one(conn, query)` | Execute query, return single `dict` or `None` |
 | `insert_row(conn, table_class, values)` | Insert a single row |
