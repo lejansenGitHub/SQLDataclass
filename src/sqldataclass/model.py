@@ -105,6 +105,7 @@ from sqlalchemy.types import TypeEngine
 # ---------------------------------------------------------------------------
 from sqldataclass.cy_function_helper import CyFunctionDetector
 from sqldataclass.query import _fast_construct
+from sqldataclass.query import execute_load as _execute_load
 from sqldataclass.query import fetch_one as _fetch_one
 from sqldataclass.query import load_all as _load_all
 from sqldataclass.query import row_builder as _row_builder
@@ -2244,25 +2245,25 @@ def _get_engine(cls: Any) -> Engine:
 # ---------------------------------------------------------------------------
 
 
-def _polymorphic_load(conn: Connection, query: Any, cls: type[_T]) -> list[_T]:
+def _polymorphic_load(conn: Connection, query: Any, cls: type[_T], *, stream: bool = False) -> list[_T]:
     """Load rows, constructing the correct STI subtype for each row if applicable."""
     sti_registry = getattr(cls, "__sqldataclass_sti_registry__", None)
     sti_column = getattr(cls, "__sqldataclass_sti_column__", None)
 
     if sti_registry is None or sti_column is None:
         # No STI — just construct cls for every row
-        return _load_all(conn, query, cls)
+        return _load_all(conn, query, cls, stream=stream)
 
     # Polymorphic: pick the right subtype per row
-    result = conn.execute(query)
-    keys = tuple(result.keys())
-    sti_position = keys.index(sti_column) if sti_column in keys else None
-    target_classes: set[type] = {cls, *sti_registry.values()}
-    builders = {target_cls: _row_builder(target_cls, keys) for target_cls in target_classes}
-    results: list[_T] = []
-    for row in result:
-        target_cls = cls if sti_position is None else sti_registry.get(row[sti_position], cls)
-        results.append(builders[target_cls](row))
+    with _execute_load(conn, query, stream=stream) as result:
+        keys = tuple(result.keys())
+        sti_position = keys.index(sti_column) if sti_column in keys else None
+        target_classes: set[type] = {cls, *sti_registry.values()}
+        builders = {target_cls: _row_builder(target_cls, keys) for target_cls in target_classes}
+        results: list[_T] = []
+        for row in result:
+            target_cls = cls if sti_position is None else sti_registry.get(row[sti_position], cls)
+            results.append(builders[target_cls](row))
     return results
 
 
@@ -2590,12 +2591,14 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
         limit: int | None = None,
         offset: int | None = None,
         apply_default_where: bool = True,
+        stream: bool = False,
     ) -> list[Any]:
         """Load all matching rows as instances of this class.
 
         If *conn* is ``None``, auto-creates a connection from the bound engine.
         If the class declares ``__default_where__``, it is AND-combined with
         any caller-supplied ``where``. Set ``apply_default_where=False`` to skip.
+        ``stream=True`` reads the main query through a server-side cursor on PostgreSQL.
         """
         where = _apply_discriminator_filter(klass, where)
         where = _apply_default_where(klass, where, apply_default_where)
@@ -2610,6 +2613,7 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
                     limit=limit,
                     offset=offset,
                     apply_default_where=False,
+                    stream=stream,
                 )
 
         def _apply_pagination(q: Any) -> Any:
@@ -2624,10 +2628,11 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
 
         if is_jti:
             query = _apply_pagination(_build_jti_query(klass, where=where, order_by=order_by))
-            results = _load_all(conn, query, klass)
+            results = _load_all(conn, query, klass, stream=stream)
         elif _has_join_relationships(rels):
             query = _apply_pagination(_build_joined_query(klass, where=where, order_by=order_by))
-            results = [_hydrate_row(klass, row_dict) for row_dict in _row_dicts(conn.execute(query))]
+            with _execute_load(conn, query, stream=stream) as result:
+                results = [_hydrate_row(klass, row_dict) for row_dict in _row_dicts(result)]
         elif rels:
             query = sa_select(klass.__table__)
             if where is not None:
@@ -2635,7 +2640,7 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
             if order_by is not None:
                 query = query.order_by(*order_by) if isinstance(order_by, list | tuple) else query.order_by(order_by)
             query = _apply_pagination(query)
-            results = _load_all(conn, query, klass)
+            results = _load_all(conn, query, klass, stream=stream)
         else:
             query = sa_select(klass.__table__)
             if where is not None:
@@ -2643,7 +2648,7 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
             if order_by is not None:
                 query = query.order_by(*order_by) if isinstance(order_by, list | tuple) else query.order_by(order_by)
             query = _apply_pagination(query)
-            return _polymorphic_load(conn, query, klass)
+            return _polymorphic_load(conn, query, klass, stream=stream)
 
         _populate_collections(klass, results, conn)
         _populate_scalar_chains(results, conn, _depth=0)
@@ -3146,13 +3151,15 @@ class SQLDataclass(metaclass=SQLDataclassMeta):
         def select(cls) -> Any: ...
 
         @classmethod
-        def load_all(
+        def load_all(  # noqa: PLR0913  # mirrors the attached _model_load_all
             cls,
             conn: Connection | None = None,
             where: Any = None,
             order_by: Any = None,
             limit: int | None = None,
             offset: int | None = None,
+            *,
+            stream: bool = False,
         ) -> list[Self]: ...
 
         @classmethod
