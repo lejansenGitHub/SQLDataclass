@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from sqlalchemy import LargeBinary, String, Time
 
 from sqldataclass import Field, Relationship, SQLDataclass
-from sqldataclass.model import _default_tablename, _get_pk_columns, _python_type_to_sa
+from sqldataclass.model import _default_tablename, _python_type_to_sa
 from sqldataclass.write import flatten_for_table
 
 # ---------------------------------------------------------------------------
@@ -194,25 +194,6 @@ class TestDefaultTablenameEdgeCases:
 
     def test_already_lowercase(self) -> None:
         assert _default_tablename("hero") == "hero"
-
-
-# ---------------------------------------------------------------------------
-# Composite PK raises error for collection relationships
-# ---------------------------------------------------------------------------
-
-
-class TestCompositePKError:
-    """Test that composite PKs work with _get_pk_columns."""
-
-    def test_composite_pk_returns_multiple_columns(self) -> None:
-        class CompositePK(SQLDataclass, table=True):
-            __tablename__ = "composite_pk_model"
-            a: int = Field(default=0, primary_key=True)
-            b: int = Field(default=0, primary_key=True)
-
-        pk_cols = _get_pk_columns(CompositePK)
-        assert len(pk_cols) == 2
-        assert {c.name for c in pk_cols} == {"a", "b"}
 
 
 # ---------------------------------------------------------------------------

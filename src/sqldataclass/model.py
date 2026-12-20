@@ -37,6 +37,7 @@ import builtins
 import re
 import sys
 import types
+from collections.abc import Iterable, Iterator
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
@@ -45,11 +46,13 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from enum import StrEnum
 from functools import lru_cache
+from itertools import groupby
 from typing import (
     TYPE_CHECKING,
     Annotated,
     Any,
     ClassVar,
+    ForwardRef,
     Literal,
     Self,
     Sequence,
@@ -92,6 +95,7 @@ from sqlalchemy import (
     update as sa_update,
 )
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.types import TypeEngine
 
 # ---------------------------------------------------------------------------
@@ -286,6 +290,9 @@ class RelationshipInfo:
     ``{relationship_name}_id``; the named local column is used as the join source.
     Note: this is the *local* column name on the parent model, not the
     ``target_table.target_col`` string used by ``Field(foreign_key=...)``.
+    On a collection it names the column on the child (one-to-many) or link model
+    (many-to-many) that references this model; it is required when several
+    columns there reference this model.
 
     ``polymorphic_fks`` (dict) — for N:1 polymorphic reference across several
     independent catalog tables. Maps each discriminator value to a
@@ -448,6 +455,14 @@ def Relationship(  # noqa: PLR0913  # documented kwargs surface
     column that already declares ``Field(foreign_key=...)`` pointing at the
     target). It suppresses the default auto-injection of ``{name}_id``.
 
+    Collection bound to one of several FK columns on the child or link model::
+
+        home_matches: list[Match] = Relationship(foreign_key="home_club_id")
+        friends: list[Person] = Relationship(link_model=Friendship, foreign_key="person_id")
+
+    On a collection, ``foreign_key`` names the column on the child or link model
+    that references this model; a link model's other FK leads to the target.
+
     Polymorphic reference (N:1 across catalog tables)::
 
         class Line(SQLDataclass, table=True):
@@ -576,7 +591,12 @@ def _inject_implicit_fk_fields(  # noqa: PLR0912  # branches scale with relation
         # and instead validate that the named local column exists.
         rel_default = namespace.get(field_name)
         rel_info = _get_rel_info(rel_default) if isinstance(rel_default, FieldInfo) else None
+        type_hint = resolved_hints.get(field_name)
+        inner = _unwrap_optional(type_hint)[0] if type_hint is not None else None
+
         if rel_info is not None and rel_info.foreign_key is not None:
+            if get_origin(inner) is list:
+                continue  # names a column on the child or link model, resolved when loading
             local_fk_name = rel_info.foreign_key
             if local_fk_name not in resolved_hints and local_fk_name not in annotations:
                 msg = (
@@ -605,11 +625,8 @@ def _inject_implicit_fk_fields(  # noqa: PLR0912  # branches scale with relation
         if fk_field_name in resolved_hints or fk_field_name in annotations:
             continue  # explicit FK already declared
 
-        type_hint = resolved_hints.get(field_name)
         if type_hint is None:
             continue
-
-        inner, _is_optional = _unwrap_optional(type_hint)
 
         # Skip collections (one-to-many / many-to-many) and unions (discriminated)
         if get_origin(inner) is list:
@@ -632,29 +649,45 @@ def _inject_implicit_fk_fields(  # noqa: PLR0912  # branches scale with relation
         pk_name = pk_cols[0]
 
         # Inject the FK field
-        fk_target = f"{target_tablename}.{pk_name}"
+        fk_target = f"{target_table.fullname}.{pk_name}"
         fk_field_info = Field(default=None, foreign_key=fk_target)
         resolved_hints[fk_field_name] = int | None
         annotations[fk_field_name] = "int | None"
         namespace[fk_field_name] = fk_field_info
 
 
-def _build_table(  # noqa: PLR0913  # internal builder, clarity over arg count
-    tablename: str,
+def _classify_fields(annotations: dict[str, Any], namespace: dict[str, Any]) -> tuple[set[str], set[str], set[str]]:
+    """Return the relationship, ``column=False`` and ``server_managed`` field names among *annotations*."""
+    relationship_fields: set[str] = set()
+    non_column_fields: set[str] = set()
+    server_managed_fields: set[str] = set()
+    for field_name in annotations:
+        default_val = namespace.get(field_name)
+        if _is_relationship(default_val):
+            relationship_fields.add(field_name)
+        elif isinstance(default_val, FieldInfo):
+            sa_info = _get_sa_info(default_val)
+            if sa_info is None:
+                continue
+            if not sa_info.column:
+                # column=False fields may or may not declare a default. If they don't,
+                # pydantic enforces required-at-construction via its own validator,
+                # which produces a clearer error path than a hand-rolled TypeError here.
+                non_column_fields.add(field_name)
+            if sa_info.server_managed:
+                server_managed_fields.add(field_name)
+    return relationship_fields, non_column_fields, server_managed_fields
+
+
+def _build_columns(
     resolved_hints: dict[str, Any],
     namespace: dict[str, Any],
-    target_metadata: MetaData,
     *,
     relationship_fields: set[str],
-    table_args: tuple[Any, ...] | None = None,
-) -> Table:
-    """Create a SQLAlchemy ``Table`` from resolved type hints and field defaults.
+) -> list[Column[Any]]:
+    """Build the columns for resolved type hints and their ``Field(...)`` options.
 
-    Fields in *relationship_fields* and fields with ``column=False`` are skipped.
-
-    *table_args* is the value of ``__table_args__`` on the model class, following
-    the SQLAlchemy convention: either a tuple of constraints/indexes optionally
-    ending with a dict of keyword arguments, or a plain dict of keyword arguments.
+    Fields in *relationship_fields*, ``ClassVar`` fields and fields with ``column=False`` are skipped.
     """
     columns: list[Column[Any]] = []
     for field_name, type_hint in resolved_hints.items():
@@ -671,7 +704,25 @@ def _build_table(  # noqa: PLR0913  # internal builder, clarity over arg count
         if sa_info is not None and not sa_info.column:
             continue
         columns.append(_build_sa_column(field_name, type_hint, sa_info))
+    return columns
 
+
+def _build_table(  # noqa: PLR0913  # internal builder, clarity over arg count
+    tablename: str,
+    resolved_hints: dict[str, Any],
+    namespace: dict[str, Any],
+    target_metadata: MetaData,
+    *,
+    relationship_fields: set[str],
+    table_args: tuple[Any, ...] | None = None,
+) -> Table:
+    """Create a SQLAlchemy ``Table`` from resolved type hints and field defaults.
+
+    *table_args* is the value of ``__table_args__`` on the model class, following
+    the SQLAlchemy convention: either a tuple of constraints/indexes optionally
+    ending with a dict of keyword arguments, or a plain dict of keyword arguments.
+    """
+    columns = _build_columns(resolved_hints, namespace, relationship_fields=relationship_fields)
     extra_args: tuple[Any, ...] = ()
     table_kwargs: dict[str, Any] = {}
     if table_args is not None:
@@ -685,6 +736,21 @@ def _build_table(  # noqa: PLR0913  # internal builder, clarity over arg count
                 extra_args = table_args
 
     return Table(tablename, target_metadata, *columns, *extra_args, **table_kwargs)
+
+
+def _fk_map(columns: Iterable[Column[Any]]) -> dict[str, Column[Any]]:
+    """Map each referenced table's ``fullname`` to the local FK column, for fast lookups.
+
+    FK targets that do not exist yet (forward refs) are left out; callers then use the slow path.
+    """
+    fk_map: dict[str, Column[Any]] = {}
+    for col in columns:
+        for fk in col.foreign_keys:
+            try:
+                fk_map[fk.column.table.fullname] = col
+            except Exception:
+                pass  # target table not yet created, will use slow path
+    return fk_map
 
 
 # ---------------------------------------------------------------------------
@@ -709,6 +775,22 @@ class _ResolvedRelationship:
     # Many-to-one only: OUTER (default) or INNER. Polymorphic/discriminated
     # variants always use OUTER because variants are mutually exclusive.
     join_type: JoinType = JoinType.OUTER
+    # Relationship(foreign_key=...); for collections the child / link column referencing this model.
+    foreign_key: str | None = None
+
+
+def _forward_ref_name(target_type: Any) -> Any:
+    """Return a forward-referenced target (``ForwardRef("Team")``, ``"Team | None"``) as its class name.
+
+    That name is the form ``_resolve_forward_ref`` looks up later. Other targets pass through.
+    """
+    if isinstance(target_type, ForwardRef):
+        target_type = target_type.__forward_arg__
+    if isinstance(target_type, str):
+        names = [name.strip() for name in target_type.split("|") if name.strip() != "None"]
+        if len(names) == 1:
+            return names[0]
+    return target_type
 
 
 def _resolve_relationships(
@@ -759,7 +841,7 @@ def _resolve_relationships(
 
         rels[field_name] = _ResolvedRelationship(
             field_name=field_name,
-            target_types=target_types,
+            target_types=[_forward_ref_name(target_type) for target_type in target_types],
             discriminator=rel_info.discriminator,
             is_optional=is_optional or kind in ("many_to_one", "polymorphic_fk"),
             kind=kind,
@@ -768,21 +850,22 @@ def _resolve_relationships(
             order_by=rel_info.order_by,
             polymorphic_fks=rel_info.polymorphic_fks,
             join_type=rel_info.join_type,
+            foreign_key=rel_info.foreign_key,
         )
     return rels
 
 
-def _find_fk_join_condition(source_table: Table, target_table: Table) -> Any | None:
-    """Find the join condition from FKs on source that reference target."""
+def _find_fk_join_condition(source_table: Table, target_table: Table, target_from: Any) -> Any | None:
+    """Find the join condition from FKs on source that reference target, on ``target_from`` (the table or its alias)."""
     for col in source_table.columns:
         for fk in col.foreign_keys:
             if fk.column.table is target_table:
-                return col == fk.column
+                return col == target_from.c[fk.column.name]
     # Also check reverse: target FK → source
     for col in target_table.columns:
         for fk in col.foreign_keys:
             if fk.column.table is source_table:
-                return col == fk.column
+                return target_from.c[col.name] == fk.column
     return None
 
 
@@ -827,7 +910,10 @@ def _build_joined_query(cls: Any, where: Any = None, order_by: Any = None) -> An
     """Build a SELECT with labeled columns and JOINs for scalar relationships.
 
     Collection relationships (one-to-many, many-to-many) are loaded via
-    separate queries in ``_populate_collections``, not via JOINs.
+    separate queries in ``_populate_collections``, not via JOINs. The first join
+    of a table stays unaliased, so ``where=Team.c.name == ...`` filters it; a
+    table already in the FROM (self-reference, second relationship to it) is
+    joined through a per-field alias.
     """
     base_table: Table = cls.__table__
     relationships: dict[str, _ResolvedRelationship] = cls.__relationships__
@@ -838,6 +924,7 @@ def _build_joined_query(cls: Any, where: Any = None, order_by: Any = None) -> An
     # Build join chain — only for scalar relationships (many-to-one, discriminated,
     # polymorphic-FK).
     base_from: Any = base_table
+    joined_tables: set[Table] = {base_table}
     for field_name, rel in relationships.items():
         if rel.kind in ("one_to_many", "many_to_many"):
             continue  # loaded separately
@@ -865,19 +952,26 @@ def _build_joined_query(cls: Any, where: Any = None, order_by: Any = None) -> An
                     local_col == target_alias.c[pk_name],
                 )
             continue
+        _ensure_resolved(rel)
         for target_type in rel.target_types:
             if not hasattr(target_type, "__table__"):
                 continue
             target_table = target_type.__table__
+            target_from = (
+                target_table.alias(f"{field_name}__{target_table.name}")
+                if target_table in joined_tables
+                else target_table
+            )
+            joined_tables.add(target_table)
             prefix = f"__{field_name}__{target_table.name}__"
-            labeled.extend(c.label(f"{prefix}{c.name}") for c in target_table.columns)
+            labeled.extend(c.label(f"{prefix}{c.name}") for c in target_from.columns)
 
-            join_cond = _find_fk_join_condition(base_table, target_table)
+            join_cond = _find_fk_join_condition(base_table, target_table, target_from)
             if join_cond is not None:
                 if rel.join_type is JoinType.INNER:
-                    base_from = base_from.join(target_table, join_cond)
+                    base_from = base_from.join(target_from, join_cond)
                 else:
-                    base_from = base_from.outerjoin(target_table, join_cond)
+                    base_from = base_from.outerjoin(target_from, join_cond)
 
     query = sa_select(*labeled).select_from(base_from)
 
@@ -993,50 +1087,79 @@ def _hydrate_row(cls: Any, row_dict: dict[str, Any]) -> Any:
 # ---------------------------------------------------------------------------
 
 _MODEL_REGISTRY: dict[str, Any] = {}
+"""Maps ``Table.fullname`` (``schema.table``, or the bare name without a schema) → model class."""
 
 
-def _get_pk_columns(cls: Any) -> list[Column[Any]]:
-    """Get the primary key column(s) for a table model."""
-    return list(cls.__table__.primary_key.columns)
+def _foreign_key_to(
+    table: Table,
+    referenced_table: Table,
+    field_name: str,
+    *,
+    column_name: str | None = None,
+    exclude: Column[Any] | None = None,
+) -> ForeignKey | None:
+    """Return the one FK on *table* that references *referenced_table*.
+
+    Only the column *column_name* is considered if given, *exclude* never. Raises ``TypeError``
+    instead of guessing when several FKs qualify or the named column has none.
+    """
+    candidates = [
+        foreign_key
+        for column in table.columns
+        if column is not exclude and (column_name is None or column.name == column_name)
+        for foreign_key in column.foreign_keys
+        if foreign_key.column.table is referenced_table
+    ]
+    if column_name is not None and not candidates:
+        msg = (
+            f"Relationship {field_name!r} names foreign_key={column_name!r}, "
+            f"but {table.name}.{column_name} has no foreign key to {referenced_table.name}"
+        )
+        raise TypeError(msg)
+    if len(candidates) > 1:
+        column_names = ", ".join(foreign_key.parent.name for foreign_key in candidates)
+        msg = (
+            f"Relationship {field_name!r} cannot choose between the foreign keys {column_names} "
+            f"of {table.name} to {referenced_table.name}; name the column that references this "
+            "model with Relationship(foreign_key=...)"
+        )
+        raise TypeError(msg)
+    return candidates[0] if candidates else None
 
 
-def _get_pk_value(obj: Any, pk_names: list[str]) -> Any:
-    """Get PK value as a scalar (single PK) or tuple (composite PK)."""
-    if len(pk_names) == 1:
-        return getattr(obj, pk_names[0])
-    return tuple(getattr(obj, name) for name in pk_names)
+def _parents_by_value(parents: list[Any], column_name: str) -> dict[Any, list[Any]]:
+    """Group *parents* by their value in *column_name*, the column a collection's FK references."""
+    parents_by_value: dict[Any, list[Any]] = {}
+    for parent in parents:
+        parents_by_value.setdefault(getattr(parent, column_name), []).append(parent)
+    return parents_by_value
 
 
-def _find_fk_column(child_table: Table, parent_table: Table) -> Column[Any] | None:
-    """Find the FK column on child_table that references parent_table."""
-    # Fast path: check model registry for cached FK map
-    child_cls = _MODEL_REGISTRY.get(child_table.name)
-    if child_cls is not None:
-        fk_map: dict[str, Any] = getattr(child_cls, "__fk_map__", {})
-        cached: Column[Any] | None = fk_map.get(parent_table.name)
-        if cached is not None:
-            return cached
-    # Slow path: scan columns
-    for col in child_table.columns:
-        for fk in col.foreign_keys:
-            if fk.column.table is parent_table:
-                return col
-    return None
+_MAX_IDS_PER_IN = 999
+"""Values per ``IN`` list: 999 is SQLite's bound-parameter limit before 3.32, the lowest of the supported databases."""
+
+
+def _in_batches(column: ColumnElement[Any], values: Sequence[Any]) -> Iterator[ColumnElement[bool]]:
+    """Yield ``column IN (...)`` conditions covering *values*, at most ``_MAX_IDS_PER_IN`` values each."""
+    for start in range(0, len(values), _MAX_IDS_PER_IN):
+        yield column.in_(values[start : start + _MAX_IDS_PER_IN])
 
 
 def _resolve_forward_ref(tp: Any) -> Any:
-    """Resolve a string forward reference to a model class via the registry."""
+    """Resolve a string forward reference to a model class via the registry.
+
+    Tries the registry key (``schema.table`` or a schema-less table name) and its snake case,
+    then the bare table name of schema-qualified models, then the class name.
+    """
     if isinstance(tp, str):
-        # Try direct tablename lookup
-        resolved = _MODEL_REGISTRY.get(tp)
-        if resolved is not None:
-            return resolved
-        # Try snake_case conversion
-        snake = _default_tablename(tp)
-        resolved = _MODEL_REGISTRY.get(snake)
-        if resolved is not None:
-            return resolved
-        # Try class name match
+        snake_case_name = _default_tablename(tp)
+        for key in (tp, snake_case_name):
+            resolved = _MODEL_REGISTRY.get(key)
+            if resolved is not None:
+                return resolved
+        for registered_cls in _MODEL_REGISTRY.values():
+            if registered_cls.__tablename__ in (tp, snake_case_name):
+                return registered_cls
         for registered_cls in _MODEL_REGISTRY.values():
             if registered_cls.__name__ == tp:
                 return registered_cls
@@ -1083,7 +1206,7 @@ def _type_hints_keeping_forward_refs(temp_cls: type) -> dict[str, Any]:
     return hints
 
 
-def _populate_collections(  # noqa: PLR0912  # many relationship variants require many branches
+def _populate_collections(
     cls: Any,
     parents: list[Any],
     conn: Connection,
@@ -1107,15 +1230,6 @@ def _populate_collections(  # noqa: PLR0912  # many relationship variants requir
         return
 
     parent_table: Table = cls.__table__
-    pk_cols = _get_pk_columns(cls)
-    pk_names = [c.name for c in pk_cols]
-    parent_pks: list[Any] = []
-    pk_to_parents: dict[Any, list[Any]] = {}
-    for p in parents:
-        pk_val = _get_pk_value(p, pk_names)
-        parent_pks.append(pk_val)
-        pk_to_parents.setdefault(pk_val, []).append(p)
-
     all_loaded_children: list[Any] = []
 
     for field_name, rel in collection_rels.items():
@@ -1130,8 +1244,8 @@ def _populate_collections(  # noqa: PLR0912  # many relationship variants requir
                 field_name,
                 child_type=child_type,
                 parent_table=parent_table,
-                parent_pks=parent_pks,
-                pk_to_parents=pk_to_parents,
+                parents=parents,
+                foreign_key=rel.foreign_key,
                 order_by=rel.order_by,
                 back_populates=rel.back_populates,
             )
@@ -1142,8 +1256,8 @@ def _populate_collections(  # noqa: PLR0912  # many relationship variants requir
                 target_type=child_type,
                 link_model=rel.link_model,
                 parent_table=parent_table,
-                parent_pks=parent_pks,
-                pk_to_parents=pk_to_parents,
+                parents=parents,
+                foreign_key=rel.foreign_key,
                 order_by=rel.order_by,
             )
 
@@ -1181,12 +1295,13 @@ def _reload_scalar_relationships(objects: list[Any], cls: Any, conn: Connection)
         if not hasattr(target_type, "__table__"):
             continue
 
-        # Find FK column name on cls that references target
+        # Find FK column name on cls that references target, and the target column it references
         fk_field: str | None = None
         for col in cls.__table__.columns:
             for fk in col.foreign_keys:
                 if fk.column.table is target_type.__table__:
                     fk_field = col.name
+                    referenced_column = fk.column
                     break
             if fk_field:
                 break
@@ -1194,32 +1309,32 @@ def _reload_scalar_relationships(objects: list[Any], cls: Any, conn: Connection)
             continue
 
         # Collect FK values for objects where this relationship is None
-        fk_values: list[Any] = []
+        fk_values: set[Any] = set()
         for obj in objects:
             if getattr(obj, rel.field_name, None) is None:
                 fk_val = getattr(obj, fk_field, None)
                 if fk_val is not None:
-                    fk_values.append(fk_val)
+                    fk_values.add(fk_val)
 
         if not fk_values:
             continue
 
         # Load target objects in batch
         target_table: Table = target_type.__table__
-        target_pk = list(target_table.primary_key.columns)[0]
-        query = sa_select(target_table).where(target_pk.in_(fk_values))
-        result = conn.execute(query)
-        keys = tuple(result.keys())
-        build = _row_builder(target_type, keys)
-        pk_position = keys.index(target_pk.name)
-        targets_by_pk: dict[Any, Any] = {row[pk_position]: build(row) for row in result}
+        targets_by_value: dict[Any, Any] = {}
+        for condition in _in_batches(referenced_column, list(fk_values)):
+            result = conn.execute(sa_select(target_table).where(condition))
+            keys = tuple(result.keys())
+            build = _row_builder(target_type, keys)
+            referenced_position = keys.index(referenced_column.name)
+            targets_by_value.update((row[referenced_position], build(row)) for row in result)
 
         # Assign to objects
         for obj in objects:
             if getattr(obj, rel.field_name, None) is None:
                 fk_val = getattr(obj, fk_field, None)
-                if fk_val in targets_by_pk:
-                    object.__setattr__(obj, rel.field_name, targets_by_pk[fk_val])
+                if fk_val in targets_by_value:
+                    object.__setattr__(obj, rel.field_name, targets_by_value[fk_val])
 
 
 def _populate_scalar_chains(objects: list[Any], conn: Connection, *, _depth: int = 0) -> None:
@@ -1265,16 +1380,17 @@ def _load_one_to_many(  # noqa: PLR0913  # relationship loading needs all contex
     *,
     child_type: Any,
     parent_table: Table,
-    parent_pks: list[Any],
-    pk_to_parents: dict[Any, list[Any]],
+    parents: list[Any],
+    foreign_key: str | None = None,
     order_by: str | None = None,
     back_populates: str | None = None,
 ) -> None:
     """Load children for a one-to-many relationship."""
     child_table: Table = child_type.__table__
-    fk_col = _find_fk_column(child_table, parent_table)
-    if fk_col is None:
+    parent_foreign_key = _foreign_key_to(child_table, parent_table, field_name, column_name=foreign_key)
+    if parent_foreign_key is None:
         return
+    fk_col = parent_foreign_key.parent
     if back_populates is not None and back_populates not in child_type.__pydantic_fields__:
         msg = (
             f"back_populates={back_populates!r} names no field on {child_type.__name__}; "
@@ -1282,19 +1398,21 @@ def _load_one_to_many(  # noqa: PLR0913  # relationship loading needs all contex
         )
         raise TypeError(msg)
 
-    query = sa_select(child_table).where(fk_col.in_(parent_pks))
+    parents_by_value = _parents_by_value(parents, parent_foreign_key.column.name)
+    query = sa_select(child_table)
     if order_by is not None and order_by in child_table.c:
         query = query.order_by(child_table.c[order_by])
-    result = conn.execute(query)
-    keys = tuple(result.keys())
-    build = _row_builder(child_type, keys)
-    fk_position = keys.index(fk_col.name)
     children_by_fk: dict[Any, list[Any]] = {}
-    for row in result:
-        children_by_fk.setdefault(row[fk_position], []).append(build(row))
+    for condition in _in_batches(fk_col, list(parents_by_value)):
+        result = conn.execute(query.where(condition))
+        keys = tuple(result.keys())
+        build = _row_builder(child_type, keys)
+        fk_position = keys.index(fk_col.name)
+        for row in result:
+            children_by_fk.setdefault(row[fk_position], []).append(build(row))
 
-    for pk_val, parent_list in pk_to_parents.items():
-        children = children_by_fk.get(pk_val, [])
+    for value, parent_list in parents_by_value.items():
+        children = children_by_fk.get(value, [])
         for parent in parent_list:
             object.__setattr__(parent, field_name, children)
             # Set back-reference on children → parent (no extra query needed)
@@ -1310,8 +1428,8 @@ def _load_many_to_many(  # noqa: PLR0913  # relationship loading needs all conte
     target_type: Any,
     link_model: Any,
     parent_table: Table,
-    parent_pks: list[Any],
-    pk_to_parents: dict[Any, list[Any]],
+    parents: list[Any],
+    foreign_key: str | None = None,
     order_by: str | None = None,
 ) -> None:
     """Load targets for a many-to-many relationship via a link table."""
@@ -1321,11 +1439,15 @@ def _load_many_to_many(  # noqa: PLR0913  # relationship loading needs all conte
     link_table: Table = link_model.__table__
     target_table: Table = target_type.__table__
 
-    # Find FK from link → parent (source) and link → target
-    source_fk_col = _find_fk_column(link_table, parent_table)
-    target_fk_col = _find_fk_column(link_table, target_table)
-    if source_fk_col is None or target_fk_col is None:
+    # Find FK from link → parent (source) and, on another link column, link → target
+    source_foreign_key = _foreign_key_to(link_table, parent_table, field_name, column_name=foreign_key)
+    if source_foreign_key is None:
         return
+    target_foreign_key = _foreign_key_to(link_table, target_table, field_name, exclude=source_foreign_key.parent)
+    if target_foreign_key is None:
+        return
+    source_fk_col = source_foreign_key.parent
+    parents_by_value = _parents_by_value(parents, source_foreign_key.column.name)
 
     # Find the PK column on target
     target_pk_cols = list(target_table.primary_key.columns)
@@ -1333,15 +1455,13 @@ def _load_many_to_many(  # noqa: PLR0913  # relationship loading needs all conte
         return
     target_pk = target_pk_cols[0]
 
-    # SELECT link.source_fk, target.* FROM link JOIN target ON link.target_fk = target.pk
-    # WHERE link.source_fk IN (parent_pks)
+    # SELECT link.source_fk, target.* FROM link JOIN target ON link.target_fk = target.<referenced column>
+    # WHERE link.source_fk IN (parent values of the column source_fk references), in batches
     labeled_source_fk = source_fk_col.label("__link_source_fk__")
     target_labeled = [c.label(f"__target__{c.name}") for c in target_table.columns]
 
-    query = (
-        sa_select(labeled_source_fk, *target_labeled)
-        .select_from(link_table.join(target_table, target_fk_col == target_pk))
-        .where(source_fk_col.in_(parent_pks))
+    query = sa_select(labeled_source_fk, *target_labeled).select_from(
+        link_table.join(target_table, target_foreign_key.parent == target_foreign_key.column)
     )
     if order_by is not None and order_by in target_table.c:
         query = query.order_by(target_table.c[order_by])
@@ -1350,16 +1470,17 @@ def _load_many_to_many(  # noqa: PLR0913  # relationship loading needs all conte
     target_pk_name = target_pk.name
     target_cache: dict[Any, Any] = {}
     targets_by_source: dict[Any, list[Any]] = {}
-    for row_dict in _row_dicts(conn.execute(query)):
-        source_fk_val = row_dict["__link_source_fk__"]
-        target_data = _extract_prefixed(row_dict, "__target__")
-        pk_val = target_data.get(target_pk_name)
-        if pk_val not in target_cache:
-            target_cache[pk_val] = _fast_construct(target_type, target_data)
-        targets_by_source.setdefault(source_fk_val, []).append(target_cache[pk_val])
+    for condition in _in_batches(source_fk_col, list(parents_by_value)):
+        for row_dict in _row_dicts(conn.execute(query.where(condition))):
+            source_fk_val = row_dict["__link_source_fk__"]
+            target_data = _extract_prefixed(row_dict, "__target__")
+            pk_val = target_data.get(target_pk_name)
+            if pk_val not in target_cache:
+                target_cache[pk_val] = _fast_construct(target_type, target_data)
+            targets_by_source.setdefault(source_fk_val, []).append(target_cache[pk_val])
 
-    for pk_val, parent_list in pk_to_parents.items():
-        targets = targets_by_source.get(pk_val, [])
+    for value, parent_list in parents_by_value.items():
+        targets = targets_by_source.get(value, [])
         for parent in parent_list:
             object.__setattr__(parent, field_name, targets)
 
@@ -1371,9 +1492,59 @@ def _load_many_to_many(  # noqa: PLR0913  # relationship loading needs all conte
 _BUILDING: set[str] = set()
 
 
+def _class_body_annotations(namespace: dict[str, Any]) -> dict[str, Any]:
+    """Return the annotations of a class body before the class exists.
+
+    CPython 3.14 (PEP 649) puts a lazy annotate function into the namespace instead of ``__annotations__``.
+    ``Format.FORWARDREF`` evaluates it like an eager class body but keeps undefined names as forward references.
+    The metaclass stores the result as ``__annotations__``, which the builders read, merge and extend.
+    """
+    annotations: dict[str, Any] = namespace.get("__annotations__", {})
+    if sys.version_info >= (3, 14) and "__annotations__" not in namespace:
+        import annotationlib
+
+        annotate = annotationlib.get_annotate_from_class_namespace(namespace)
+        if annotate is not None:
+            annotations = annotationlib.call_annotate_function(annotate, annotationlib.Format.FORWARDREF)
+    return annotations
+
+
+class _ClassAttributeOverSlot:
+    """Class access returns the class attribute, instance access the field's slot."""
+
+    __slots__ = ("class_attribute", "slot")
+
+    def __init__(self, class_attribute: Any, slot: types.MemberDescriptorType) -> None:
+        self.class_attribute = class_attribute
+        self.slot = slot
+
+    def __get__(self, instance: object, owner: type | None = None) -> Any:
+        if instance is not None:
+            return self.slot.__get__(instance, owner)
+        class_attribute_getter = getattr(type(self.class_attribute), "__get__", None)
+        if class_attribute_getter is None:
+            return self.class_attribute
+        return class_attribute_getter(self.class_attribute, None, owner)
+
+    def __set__(self, instance: object, value: Any) -> None:
+        self.slot.__set__(instance, value)
+
+
 @dataclass_transform(kw_only_default=True, field_specifiers=(Field, Relationship))
 class SQLDataclassMeta(type):
     """Metaclass that transforms a class into a pydantic dataclass with an optional SA table."""
+
+    if not TYPE_CHECKING:
+
+        def __setattr__(cls, name: str, value: Any) -> None:
+            """Keep a field's slot when a class attribute of the same name (``c``, ``metadata``, ...) is attached.
+
+            Runtime only, so type checkers keep flagging unknown class attributes.
+            """
+            slot = cls.__dict__.get(name)
+            if isinstance(slot, types.MemberDescriptorType):
+                value = _ClassAttributeOverSlot(value, slot)
+            super().__setattr__(name, value)
 
     def __new__(  # noqa: PLR0913  # every class keyword is part of the public model-definition API
         mcs,
@@ -1397,6 +1568,8 @@ class SQLDataclassMeta(type):
             if getattr(base, "__sqlmodel_is_basemodel__", False):
                 msg = f"{name} cannot inherit from both SQLDataclass and SQLModel. Use composition instead."
                 raise TypeError(msg)
+
+        namespace["__annotations__"] = _class_body_annotations(namespace)
 
         # Single-table inheritance: auto-detect if parent has __discriminator__
         sti_parent = _find_sti_parent(bases)
@@ -1478,7 +1651,7 @@ def _make_migration_validator(
 
 
 _STI_REGISTRY: dict[str, dict[str, Any]] = {}
-"""Maps parent tablename → {discriminator_value: child_class}."""
+"""Maps the parent's ``Table.fullname`` → {discriminator_value: child_class}."""
 
 
 def _find_sti_parent(bases: tuple[type, ...]) -> Any | None:
@@ -1525,23 +1698,22 @@ def _build_sti_child(  # noqa: PLR0913, PLR0915  # single-table inheritance setu
         name.lower(),
     )
 
-    # Append child-specific columns to parent table
+    # Append child-specific columns to parent table, built like the columns of a plain table
     child_annotations = namespace.get("__annotations__", {})
     parent_table: Table = parent.__table__
-    existing_col_names = {c.name for c in parent_table.columns}
-
-    for field_name, type_hint in child_annotations.items():
-        if field_name in existing_col_names:
-            continue  # already on parent table
-        if _is_relationship(namespace.get(field_name)):
-            continue  # not a column
-        try:
-            col = _build_sa_column(field_name, type_hint, None)
-            # Force nullable since not all subtypes have this column
-            col.nullable = True
-            parent_table.append_column(col)
-        except TypeError:
-            pass  # unmappable type, skip
+    relationship_fields, non_column_fields, server_managed_fields = _classify_fields(child_annotations, namespace)
+    temp_for_hints = type.__new__(type, name, (object,), {**namespace, "__annotations__": child_annotations})
+    try:
+        resolved = get_type_hints(temp_for_hints)
+    except Exception:
+        resolved = dict(child_annotations)
+    _inject_implicit_fk_fields(resolved, namespace, child_annotations, relationship_fields)
+    new_column_hints = {field_name: hint for field_name, hint in resolved.items() if field_name not in parent_table.c}
+    for column in _build_columns(new_column_hints, namespace, relationship_fields=relationship_fields):
+        # Force nullable since not all subtypes have this column
+        column.nullable = True
+        parent_table.append_column(column)
+    child_relationships = _resolve_relationships(temp_for_hints, resolved, namespace)
 
     # Build pydantic dataclass: merge parent + child fields
     qualname = f"{namespace.get('__module__', '')}.{name}"
@@ -1581,13 +1753,19 @@ def _build_sti_child(  # noqa: PLR0913, PLR0915  # single-table inheritance setu
     dc_cls.__sqldataclass_inherit__ = True
     dc_cls.__sqldataclass_discriminator_column__ = discriminator_column
     dc_cls.__sqldataclass_discriminator_value__ = discriminator_value
-    dc_cls.__relationships__ = getattr(parent, "__relationships__", {})
+    dc_cls.__relationships__ = {**getattr(parent, "__relationships__", {}), **child_relationships}
+    dc_cls.__non_column_fields__ = getattr(parent, "__non_column_fields__", frozenset[str]()) | non_column_fields
+    dc_cls.__server_managed_columns__ = (
+        getattr(parent, "__server_managed_columns__", frozenset[str]()) | server_managed_fields
+    )
     dc_cls.metadata = getattr(parent, "metadata", MetaData())
     dc_cls.c = parent.__table__.c
-    dc_cls.__table_col_names__ = getattr(parent, "__table_col_names__", frozenset[str]())
+    mapped_columns = [column for column in parent_table.columns if column.name in dc_cls.__pydantic_fields__]
+    dc_cls.__fk_map__ = _fk_map(mapped_columns)
+    dc_cls.__table_col_names__ = frozenset(column.name for column in mapped_columns)
 
     # Register subtype for polymorphic loading
-    parent_key = parent.__tablename__
+    parent_key = parent.__table__.fullname
     _STI_REGISTRY.setdefault(parent_key, {})[discriminator_value] = dc_cls
 
     # Store registry ref on parent for polymorphic load_all
@@ -1835,7 +2013,9 @@ def _build_jti_child(  # noqa: PLR0912, PLR0913, PLR0915  # joined-table inherit
     child_columns: list[Column[Any]] = []
     # PK/FK column referencing parent PK
     child_columns.append(
-        Column(pk_name, type(parent_pk_col.type)(), ForeignKey(f"{parent.__tablename__}.{pk_name}"), primary_key=True)
+        Column(
+            pk_name, type(parent_pk_col.type)(), ForeignKey(f"{parent.__table__.fullname}.{pk_name}"), primary_key=True
+        )
     )
     # Child-specific data columns
     for field_name, type_hint in child_resolved.items():
@@ -1893,14 +2073,14 @@ def _build_jti_child(  # noqa: PLR0912, PLR0913, PLR0915  # joined-table inherit
     for col in child_table.columns:
         for fk in col.foreign_keys:
             try:
-                fk_map[fk.column.table.name] = col
+                fk_map[fk.column.table.fullname] = col
             except Exception:
                 pass
     dc_cls.__fk_map__ = fk_map
     dc_cls.__table_col_names__ = frozenset(c.name for c in child_table.columns)
 
     _attach_convenience_methods(dc_cls)
-    _MODEL_REGISTRY[tablename] = dc_cls
+    _MODEL_REGISTRY[child_table.fullname] = dc_cls
 
     return dc_cls
 
@@ -1914,7 +2094,7 @@ def _find_metadata(bases: tuple[type, ...]) -> MetaData:
     return MetaData()
 
 
-def _build_sqldataclass(  # noqa: PLR0912, PLR0913, PLR0915  # metaclass builder is inherently complex
+def _build_sqldataclass(  # noqa: PLR0913, PLR0915  # metaclass builder is inherently complex
     mcs: type,
     name: str,
     bases: tuple[type, ...],
@@ -1931,26 +2111,8 @@ def _build_sqldataclass(  # noqa: PLR0912, PLR0913, PLR0915  # metaclass builder
     table_args = namespace.pop("__table_args__", None)
     target_metadata = _find_metadata(bases)
 
-    # Detect non-column, relationship, and server-managed fields
-    relationship_fields: set[str] = set()
-    non_column_fields: set[str] = set()
-    server_managed_fields: set[str] = set()
+    relationship_fields, non_column_fields, server_managed_fields = _classify_fields(annotations, namespace)
     resolved_rels: dict[str, _ResolvedRelationship] = {}
-    for field_name in annotations:
-        default_val = namespace.get(field_name)
-        if _is_relationship(default_val):
-            relationship_fields.add(field_name)
-        elif isinstance(default_val, FieldInfo):
-            sa_info = _get_sa_info(default_val)
-            if sa_info is None:
-                continue
-            if not sa_info.column:
-                # column=False fields may or may not declare a default. If they don't,
-                # pydantic enforces required-at-construction via its own validator,
-                # which produces a clearer error path than a hand-rolled TypeError here.
-                non_column_fields.add(field_name)
-            if sa_info.server_managed:
-                server_managed_fields.add(field_name)
 
     # Build SA table before pydantic transforms the class
     sa_table: Table | None = None
@@ -2010,21 +2172,12 @@ def _build_sqldataclass(  # noqa: PLR0912, PLR0913, PLR0915  # metaclass builder
         dc_cls.__tablename__ = tablename
         dc_cls.metadata = target_metadata
         dc_cls.c = sa_table.c
-        # Pre-compute FK map for fast lookups: {target_table_name: fk_column}
-        # Wrapped in try/except because FK targets may not exist yet (forward refs)
-        fk_map: dict[str, Column[Any]] = {}
-        for col in sa_table.columns:
-            for fk in col.foreign_keys:
-                try:
-                    fk_map[fk.column.table.name] = col
-                except Exception:
-                    pass  # target table not yet created, will use slow path
-        dc_cls.__fk_map__ = fk_map
+        dc_cls.__fk_map__ = _fk_map(sa_table.columns)
         dc_cls.__table_col_names__ = frozenset(c.name for c in sa_table.columns)
         dc_cls.__server_managed_columns__ = frozenset(server_managed_fields)
         _attach_convenience_methods(dc_cls)
         # Register for forward reference resolution
-        _MODEL_REGISTRY[tablename] = dc_cls
+        _MODEL_REGISTRY[sa_table.fullname] = dc_cls
     else:
         dc_cls.metadata = target_metadata
 
@@ -2084,7 +2237,8 @@ def _polymorphic_load(conn: Connection, query: Any, cls: type[_T]) -> list[_T]:
     result = conn.execute(query)
     keys = tuple(result.keys())
     sti_position = keys.index(sti_column) if sti_column in keys else None
-    builders = {target_cls: _row_builder(target_cls, keys) for target_cls in {cls, *sti_registry.values()}}
+    target_classes: set[type] = {cls, *sti_registry.values()}
+    builders = {target_cls: _row_builder(target_cls, keys) for target_cls in target_classes}
     results: list[_T] = []
     for row in result:
         target_cls = cls if sti_position is None else sti_registry.get(row[sti_position], cls)
@@ -2122,12 +2276,13 @@ def _apply_default_where(klass: Any, where: Any, apply: bool) -> Any:  # noqa: F
     return expr
 
 
-def _apply_discriminator_on_insert(klass: Any, flat: dict[str, Any]) -> dict[str, Any]:
-    """If klass is an inherited subtype, set the discriminator value on insert."""
-    if not getattr(klass, "__sqldataclass_inherit__", False):
-        return flat
-    flat[klass.__sqldataclass_discriminator_column__] = klass.__sqldataclass_discriminator_value__
-    return flat
+def _insert_values(instance: Any) -> dict[str, Any]:
+    """Column values every insert path writes for *instance*, with the STI discriminator set."""
+    klass = type(instance)
+    values = _flatten_for_table(instance)
+    if getattr(klass, "__sqldataclass_inherit__", False):
+        values[klass.__sqldataclass_discriminator_column__] = klass.__sqldataclass_discriminator_value__
+    return values
 
 
 def _insert_relationships(instance: Any, conn: Connection) -> None:
@@ -2171,7 +2326,7 @@ def _insert_many_to_one_relationship(
     if pk_value is None:
         related.insert(conn)
         pk_value = getattr(related, pk_name)
-    fk_col = fk_map.get(target_table.name)
+    fk_col = fk_map.get(target_table.fullname)
     if fk_col is not None:
         object.__setattr__(instance, fk_col.name, pk_value)
 
@@ -2241,48 +2396,11 @@ def _server_default_columns(sa_table: Table) -> frozenset[str]:
     )
 
 
-def _jti_insert(instance: Any, conn: Connection) -> None:
-    """Insert a JTI child through its full ancestor chain (root first, leaf last)."""
-    cls = type(instance)
-    child_table: Table = cls.__table__
-    ancestor_tables: tuple[Table, ...] = cls.__jti_ancestor_tables__
-    all_tables = (*ancestor_tables, child_table)
-    pk_name: str = list(ancestor_tables[0].primary_key.columns)[0].name
-
-    # Get all field values
-    raw = {field_name: getattr(instance, field_name) for field_name in instance.__pydantic_fields__}
-    excluded = set(cls.__relationships__) | set(cls.__non_column_fields__)
-
-    # INSERT each table in order: root → ... → leaf
-    for table in all_tables:
-        table_col_names = {c.name for c in table.columns}
-        server_defaults = _server_default_columns(table)
-        table_data = {
-            k: v
-            for k, v in raw.items()
-            if k in table_col_names and k not in excluded and not (v is None and k in server_defaults)
-        }
-
-        # Strip None PK on root (let DB generate), set PK on descendants
-        if table is ancestor_tables[0]:
-            if table_data.get(pk_name) is None:
-                table_data.pop(pk_name, None)
-        else:
-            table_data[pk_name] = getattr(instance, pk_name)
-
-        result = conn.execute(table.insert().values(table_data).returning(table))
-        row = result.mappings().fetchone()
-        if row:
-            for key, value in row.items():
-                if hasattr(instance, key):
-                    object.__setattr__(instance, key, value)
-
-
 def _jti_insert_many(klass: Any, objects: Sequence[Any], conn: Connection) -> None:
-    """Bulk-insert JTI children: one bulk INSERT per table in the ancestor chain.
+    """Insert JTI children through the ancestor chain, root first; ``insert()`` passes one object.
 
-    Uses ``INSERT ... RETURNING`` on each table to propagate generated PKs
-    to the next level.
+    Per table, None is left out for server-default columns (the database fills them), and each run of rows
+    with the same columns goes into one ``INSERT ... RETURNING`` that propagates PKs to the next level.
     """
     child_table: Table = klass.__table__
     ancestor_tables: tuple[Table, ...] = klass.__jti_ancestor_tables__
@@ -2296,23 +2414,31 @@ def _jti_insert_many(klass: Any, objects: Sequence[Any], conn: Connection) -> No
 
     # Bulk INSERT each table in order: root → ... → leaf
     for idx, table in enumerate(all_tables):
-        table_col_names = {c.name for c in table.columns}
+        value_columns = frozenset(c.name for c in table.columns) - excluded
+        server_defaults = _server_default_columns(table)
 
         rows: list[dict[str, Any]] = []
         for obj, raw in zip(objects, raw_list, strict=True):
-            row_data = {k: v for k, v in raw.items() if k in table_col_names and k not in excluded}
+            row_data = {
+                k: v for k, v in raw.items() if k in value_columns and (v is not None or k not in server_defaults)
+            }
             if idx == 0:
                 row_data.pop(pk_name, None) if row_data.get(pk_name) is None else None
             else:
                 row_data[pk_name] = getattr(obj, pk_name)
             rows.append(row_data)
 
-        # All levels use RETURNING to propagate PKs and server defaults
-        result = conn.execute(table.insert().returning(table), rows)
-        for obj, returned_row in zip(objects, result.mappings(), strict=True):
-            for key, value in returned_row.items():
-                if hasattr(obj, key):
-                    object.__setattr__(obj, key, value)
+        statement = table.insert().returning(table)
+        run_start = 0
+        for _, run in groupby(rows, key=dict.keys):
+            run_rows = list(run)
+            result = conn.execute(statement, run_rows)
+            run_objects = objects[run_start : run_start + len(run_rows)]
+            for obj, returned_row in zip(run_objects, result.mappings(), strict=True):
+                for key, value in returned_row.items():
+                    if hasattr(obj, key):
+                        object.__setattr__(obj, key, value)
+            run_start += len(run_rows)
 
 
 def _jti_update(klass: Any, values: dict[str, Any], conn: Connection, where: Any) -> int:
@@ -2367,7 +2493,8 @@ def _jti_delete(klass: Any, conn: Connection, where: Any) -> int:
 
     # Delete in reverse order: leaf → ... → root (respects FK constraints)
     for table in reversed(all_tables):
-        conn.execute(sa_delete(table).where(table.c[pk_name].in_(pk_values)))
+        for condition in _in_batches(table.c[pk_name], pk_values):
+            conn.execute(sa_delete(table).where(condition))
     return len(pk_values)
 
 
@@ -2525,7 +2652,7 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
         if getattr(klass, "__sqldataclass_is_jti_child__", False):
             _jti_insert_many(klass, objects, conn)
             return
-        rows = [_flatten_for_table(obj) for obj in objects]
+        rows = [_insert_values(obj) for obj in objects]
         _insert_many(conn, klass, rows)
 
     def _model_insert(self: Any, conn: Connection | None = None) -> None:
@@ -2544,10 +2671,10 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
         _insert_relationships(self, conn)
 
         if getattr(type(self), "__sqldataclass_is_jti_child__", False):
-            _jti_insert(self, conn)
+            _jti_insert_many(type(self), [self], conn)
             return
 
-        flat = _apply_discriminator_on_insert(type(self), _flatten_for_table(self))
+        flat = _insert_values(self)
         target_table = type(self).__table__
         result = conn.execute(target_table.insert().values(flat).returning(target_table))
         row = result.mappings().fetchone()
@@ -2568,7 +2695,7 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
             with _get_engine(type(self)).begin() as auto_conn:
                 _model_upsert(self, auto_conn, index_elements=index_elements)
                 return
-        flat = _flatten_for_table(self)
+        flat = _insert_values(self)
         _upsert_row_returning(conn, type(self), self, flat, index_elements=index_elements)
 
     def _model_insert_if_absent(
@@ -2600,7 +2727,7 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
                     conflict_columns=conflict_columns,
                 )
         _insert_relationships(self, conn)
-        flat = _apply_discriminator_on_insert(type(self), _flatten_for_table(self))
+        flat = _insert_values(self)
         return _insert_if_absent_returning(
             conn,
             type(self),
@@ -2806,9 +2933,9 @@ class SQLDataclass(metaclass=SQLDataclassMeta):
         return result
 
     def clone(self, *, deep: bool = False) -> Self:
-        """Create a copy of this instance via dump + reload."""
+        """Create a copy of this instance via dump + reload (the load path, so ``init=False`` values are kept)."""
         data = TypeAdapter(type(self)).dump_python(self, by_alias=True)
-        new = type(self)(**data)
+        new: Self = _fast_construct(type(self), data)
         return deepcopy(new) if deep else new
 
     @staticmethod
