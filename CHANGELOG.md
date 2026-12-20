@@ -13,6 +13,15 @@ All notable changes to SQLDataclass will be documented in this file.
   has its parent's relationships next to its own, at every level, and each
   loads and inserts through the foreign key on the table that declares it.
 
+- **A joined-table child loads its discriminated and polymorphic-FK
+  relationships**: they were never loaded, so a required one (a
+  discriminated relationship has no default) raised `ValidationError` on
+  every row. The child's scalar relationships now join into its load query
+  like on a plain table, so `join_type=JoinType.INNER` filters its rows too
+  and many-to-one targets are shared per load. 100k rows on PostgreSQL:
+  with a team per row 720 → 506 ms; with 100 shared teams 383 → 426 ms,
+  the joined row building that plain tables pay as well.
+
 - **A single-table base loads next to its subtypes' columns, each row as
   its subtype**: once a subtype added a column, `Vehicle.load_all()` raised
   `ValidationError` on every row stored as a plain `Vehicle`, and a base
