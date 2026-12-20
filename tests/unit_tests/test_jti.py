@@ -583,6 +583,28 @@ def test_to_dict_includes_all_fields(engine_and_connection: tuple[object, Connec
     assert "id" in result
 
 
+def test_to_dict_keeps_list_and_dict_values_of_parent_columns() -> None:
+    """ARRAY and JSON columns of the parent table stay in a child's to_dict."""
+
+    class Animal(SQLDataclass, table=True):
+        __tablename__ = "jti_animals_todict_json"
+        id: int | None = Field(default=None, primary_key=True)
+        tags: list[str] = Field(default_factory=list)
+        attributes: dict[str, int] = Field(default_factory=dict)
+
+    class Dog(Animal, table=True):
+        __tablename__ = "jti_dogs_todict_json"
+        breed: str = ""
+
+    dog = Dog(id=1, tags=["small"], attributes={"age": 3}, breed="Pug")
+
+    # --- Act ---
+    result = dog.to_dict()
+
+    # --- Assert ---
+    assert result == {"id": 1, "tags": ["small"], "attributes": {"age": 3}, "breed": "Pug"}
+
+
 # ---------------------------------------------------------------------------
 # select
 # ---------------------------------------------------------------------------
