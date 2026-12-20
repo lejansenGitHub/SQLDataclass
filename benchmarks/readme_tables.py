@@ -4,6 +4,10 @@ Run from the repository root::
 
     uv run python -m benchmarks.readme_tables
 
+With ``SQLDATACLASS_PG_URL`` set (e.g. ``postgresql+psycopg://user:pass@localhost/db``),
+the loading table is also measured on PostgreSQL; the benchmark tables there are
+dropped and recreated.
+
 Time and memory are measured in separate runs: ``tracemalloc`` slows every
 allocation down (about 3x for ``load_all``), so a time taken while it traces
 is not the real speed. Time is the median of ``REPEATS`` runs; B/row is the
@@ -14,6 +18,7 @@ from __future__ import annotations
 
 import dataclasses
 import gc
+import os
 import platform
 import statistics
 import time
@@ -76,26 +81,34 @@ def median_milliseconds(build: Callable[[], list[Any]]) -> float:
     return statistics.median(timings)
 
 
-def retained_bytes_per_row(build: Callable[[], list[Any]]) -> int:
-    """Bytes still held by the list ``build`` returns, per row."""
+def bytes_per_row(build: Callable[[], list[Any]]) -> tuple[int, int]:
+    """Retained and peak bytes per row of one ``build`` call.
+
+    Retained is what the returned list still holds; peak is the highest
+    traced allocation during the call, which sets the memory a server needs.
+    """
     build()
     gc.collect()
     tracemalloc.start()
     before, _ = tracemalloc.get_traced_memory()
     result = build()
+    _, peak = tracemalloc.get_traced_memory()
     gc.collect()
     after, _ = tracemalloc.get_traced_memory()
     tracemalloc.stop()
     assert len(result) == ROW_COUNT
-    return round((after - before) / ROW_COUNT)
+    return round((after - before) / ROW_COUNT), round((peak - before) / ROW_COUNT)
 
 
 def markdown_table(approaches: list[Approach]) -> str:
-    """Render ``approaches`` as the README's ``Approach | B/row | Time`` table."""
-    memory = {label: retained_bytes_per_row(build) for label, build in approaches}
+    """Render ``approaches`` as the README's ``Approach | B/row | Peak B/row | Time`` table."""
+    memory = {label: bytes_per_row(build) for label, build in approaches}
     timing = {label: median_milliseconds(build) for label, build in approaches}
-    lines = ["| Approach | B/row | Time |", "|---|---:|---:|"]
-    lines += [f"| {label} | {memory[label]:,} | {timing[label]:,.0f} ms |" for label, _ in approaches]
+    lines = ["| Approach | B/row | Peak B/row | Time |", "|---|---:|---:|---:|"]
+    lines += [
+        f"| {label} | {memory[label][0]:,} | {memory[label][1]:,} | {timing[label]:,.0f} ms |"
+        for label, _ in approaches
+    ]
     return "\n".join(lines)
 
 
@@ -114,10 +127,25 @@ def construction_approaches() -> list[Approach]:
     ]
 
 
+ALL_METADATA = (SQLDataclass.metadata, _SABase.metadata, OurSQLModel.metadata, SQLModel.metadata)
+
+
 def seeded_sqlite_engine() -> Engine:
     """In-memory SQLite with the same 100k rows in every benchmark table."""
-    engine = create_engine("sqlite:///:memory:")
-    for metadata in (SQLDataclass.metadata, _SABase.metadata, OurSQLModel.metadata, SQLModel.metadata):
+    return seeded_engine(create_engine("sqlite:///:memory:"))
+
+
+def seeded_postgres_engine(url: str) -> Engine:
+    """PostgreSQL at ``url``, benchmark tables recreated with the same 100k rows."""
+    engine = create_engine(url)
+    for metadata in ALL_METADATA:
+        metadata.drop_all(engine)
+    return seeded_engine(engine)
+
+
+def seeded_engine(engine: Engine) -> Engine:
+    """Create the benchmark tables on ``engine`` and insert the same 100k rows into each."""
+    for metadata in ALL_METADATA:
         metadata.create_all(engine)
     rows = [_row(index) for index in range(ROW_COUNT)]
     with engine.begin() as conn:
@@ -170,6 +198,10 @@ def main() -> None:
     print(markdown_table(construction_approaches()))
     print("\n### Database loading — SQLite (100k rows, 20 fields)\n")
     print(markdown_table(loading_approaches(seeded_sqlite_engine())))
+    postgres_url = os.environ.get("SQLDATACLASS_PG_URL")
+    if postgres_url:
+        print("\n### Database loading — PostgreSQL (100k rows, 20 fields)\n")
+        print(markdown_table(loading_approaches(seeded_postgres_engine(postgres_url))))
 
 
 if __name__ == "__main__":

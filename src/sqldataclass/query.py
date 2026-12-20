@@ -65,10 +65,19 @@ def _dataclass_schema(cls: type) -> dict[str, Any] | None:
 
 
 def _with_positional_fields(dataclass_schema: dict[str, Any]) -> dict[str, Any]:
-    """A copy of a ``dataclass`` schema node whose fields also accept positional arguments."""
+    """A copy of a ``dataclass`` schema node whose fields also accept positional arguments.
+
+    Workaround: pydantic-core reuses the class's own keyword-only validator for a node
+    naming a finished class (since 2.42 also for the top node) unless the node has a
+    ``generic_origin``. The class itself as origin changes nothing else.
+    """
     arguments = dataclass_schema["schema"]
     fields = [{**field, "kw_only": False} for field in arguments["fields"]]
-    return {**dataclass_schema, "schema": {**arguments, "fields": fields}}
+    return {
+        "generic_origin": dataclass_schema["cls"],
+        **dataclass_schema,
+        "schema": {**arguments, "fields": fields},
+    }
 
 
 def _positional_schema(schema: dict[str, Any]) -> dict[str, Any]:
