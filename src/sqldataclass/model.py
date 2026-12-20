@@ -2323,6 +2323,40 @@ def _insert_relationships(instance: Any, conn: Connection) -> None:
             _insert_polymorphic_fk_relationship(instance, rel, conn)
 
 
+def _has_unset_primary_key(instance: Any) -> bool:
+    """Whether *instance* is a table model with a single-column primary key that has no value yet."""
+    target_table = getattr(type(instance), "__table__", None)
+    if target_table is None:
+        return False
+    primary_key_columns = list(target_table.primary_key.columns)
+    return len(primary_key_columns) == 1 and getattr(instance, primary_key_columns[0].name, None) is None
+
+
+def _insert_many_relationships(klass: Any, objects: Sequence[Any], conn: Connection) -> None:
+    """Cascade many-to-one and polymorphic-FK targets for a bulk insert, then set every object's foreign keys.
+
+    Targets without a primary key are inserted once each, in one ``insert_many(returning=True)`` per target
+    class, so their keys are known; the objects themselves stay on the fast path.
+    """
+    relationships = [
+        relationship
+        for relationship in getattr(klass, "__relationships__", {}).values()
+        if relationship.kind in ("many_to_one", "polymorphic_fk")
+    ]
+    if not relationships:
+        return
+    unset_targets_by_class: dict[Any, dict[int, Any]] = {}
+    for relationship in relationships:
+        for domain_object in objects:
+            target = getattr(domain_object, relationship.field_name, None)
+            if target is not None and _has_unset_primary_key(target):
+                unset_targets_by_class.setdefault(type(target), {})[id(target)] = target
+    for target_class, targets in unset_targets_by_class.items():
+        target_class.insert_many(conn, objects=list(targets.values()), returning=True)
+    for domain_object in objects:
+        _insert_relationships(domain_object, conn)
+
+
 def _insert_many_to_one_relationship(
     instance: Any,
     rel: _ResolvedRelationship,
@@ -2678,6 +2712,7 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
             with _get_engine(klass).begin() as auto_conn:
                 _model_insert_many(klass, auto_conn, objects=objects, returning=returning)
                 return
+        _insert_many_relationships(klass, objects, conn)
         if getattr(klass, "__sqldataclass_is_jti_child__", False):
             _jti_insert_many(klass, objects, conn)
             return
