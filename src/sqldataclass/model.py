@@ -109,7 +109,6 @@ from sqldataclass.query import execute_load as _execute_load
 from sqldataclass.query import fetch_one as _fetch_one
 from sqldataclass.query import load_all as _load_all
 from sqldataclass.query import row_builder as _row_builder
-from sqldataclass.query import row_dicts as _row_dicts
 from sqldataclass.versioning import (
     __DO_MIGRATION__,
     do_migration,
@@ -1004,13 +1003,34 @@ def _build_joined_query(cls: Any, where: Any = None, order_by: Any = None) -> An
     return query
 
 
-def _extract_prefixed(row_dict: dict[str, Any], prefix: str) -> dict[str, Any]:
-    """Extract and strip-prefix entries from a row dict."""
-    return {k.removeprefix(prefix): v for k, v in row_dict.items() if k.startswith(prefix)}
+class _PrefixedColumns:
+    """The labelled columns of one query's result, grouped by label prefix on first use.
+
+    The labels are the same for every row, so each prefix is matched against them once
+    per query instead of once per row.
+    """
+
+    def __init__(self, keys: Iterable[str]) -> None:
+        self._keys = tuple(keys)
+        self._positions_by_prefix: dict[str, dict[str, int]] = {}
+
+    def positions(self, prefix: str) -> dict[str, int]:
+        """Row positions of the columns labelled with *prefix*, keyed by the label without it; cached per prefix."""
+        positions = self._positions_by_prefix.get(prefix)
+        if positions is None:
+            positions = self._positions_by_prefix[prefix] = {
+                key.removeprefix(prefix): position for position, key in enumerate(self._keys) if key.startswith(prefix)
+            }
+        return positions
+
+    def extract(self, row: Sequence[Any], prefix: str) -> dict[str, Any]:
+        """The values of *row* in the columns labelled with *prefix*, keyed by the label without it."""
+        return {name: row[position] for name, position in self.positions(prefix).items()}
 
 
 def _hydrate_discriminated(
-    row_dict: dict[str, Any],
+    row: Sequence[Any],
+    columns: _PrefixedColumns,
     base_data: dict[str, Any],
     rel: _ResolvedRelationship,
 ) -> Any:
@@ -1021,7 +1041,7 @@ def _hydrate_discriminated(
         return None
     target_table: Table = active_type.__table__
     prefix = f"__{rel.field_name}__{target_table.name}__"
-    nested = _extract_prefixed(row_dict, prefix)
+    nested = columns.extract(row, prefix)
     disc_key: str = rel.discriminator  # type: ignore[assignment]  # narrowed to str after None check above
     if disc_key not in nested:
         nested[disc_key] = disc_value
@@ -1029,7 +1049,8 @@ def _hydrate_discriminated(
 
 
 def _hydrate_polymorphic_fk(
-    row_dict: dict[str, Any],
+    row: Sequence[Any],
+    columns: _PrefixedColumns,
     base_data: dict[str, Any],
     rel: _ResolvedRelationship,
 ) -> Any:
@@ -1049,7 +1070,7 @@ def _hydrate_polymorphic_fk(
     # disambiguate same-target entries (e.g. primary_tag_id + backup_tag_id
     # both pointing at Tag).
     prefix = f"__{rel.field_name}__{local_fk}__"
-    nested = _extract_prefixed(row_dict, prefix)
+    nested = columns.extract(row, prefix)
     # If the LEFT JOIN had no match (FK was NULL or pointed to a missing row),
     # all variant columns will be NULL — distinguish by checking the variant PK.
     pk_cols = list(target_table.primary_key.columns)
@@ -1069,34 +1090,34 @@ def _find_active_variant(variants: list[Any], discriminator: str, disc_value: An
     return None
 
 
-def _hydrate_many_to_one(row_dict: dict[str, Any], rel: _ResolvedRelationship) -> Any:
+def _hydrate_many_to_one(row: Sequence[Any], columns: _PrefixedColumns, rel: _ResolvedRelationship) -> Any:
     """Hydrate a simple many-to-one relationship field."""
     target_type = rel.target_types[0]
     if not hasattr(target_type, "__table__"):
         return None
     target_table: Table = target_type.__table__
     prefix = f"__{rel.field_name}__{target_table.name}__"
-    nested = _extract_prefixed(row_dict, prefix)
+    nested = columns.extract(row, prefix)
     if nested and any(v is not None for v in nested.values()):
         return _fast_construct(target_type, nested)
     return None
 
 
-def _hydrate_row(cls: Any, row_dict: dict[str, Any]) -> Any:
-    """Hydrate a flat row (with labeled columns) into a nested model instance."""
+def _hydrate_row(cls: Any, row: Sequence[Any], columns: _PrefixedColumns) -> Any:
+    """Hydrate a flat row (with labeled *columns*) into a nested model instance."""
     relationships: dict[str, _ResolvedRelationship] = cls.__relationships__
 
-    base_data = _extract_prefixed(row_dict, "__base__")
+    base_data = columns.extract(row, "__base__")
 
     for field_name, rel in relationships.items():
         if rel.kind in ("one_to_many", "many_to_many"):
             base_data[field_name] = []  # placeholder, populated later
         elif rel.kind == "discriminated":
-            base_data[field_name] = _hydrate_discriminated(row_dict, base_data, rel)
+            base_data[field_name] = _hydrate_discriminated(row, columns, base_data, rel)
         elif rel.kind == "polymorphic_fk":
-            base_data[field_name] = _hydrate_polymorphic_fk(row_dict, base_data, rel)
+            base_data[field_name] = _hydrate_polymorphic_fk(row, columns, base_data, rel)
         else:
-            base_data[field_name] = _hydrate_many_to_one(row_dict, rel)
+            base_data[field_name] = _hydrate_many_to_one(row, columns, rel)
 
     return _fast_construct(cls, base_data)
 
@@ -1490,9 +1511,11 @@ def _load_many_to_many(  # noqa: PLR0913  # relationship loading needs all conte
     target_cache: dict[Any, Any] = {}
     targets_by_source: dict[Any, list[Any]] = {}
     for condition in _in_batches(source_fk_col, list(parents_by_value)):
-        for row_dict in _row_dicts(conn.execute(query.where(condition))):
-            source_fk_val = row_dict["__link_source_fk__"]
-            target_data = _extract_prefixed(row_dict, "__target__")
+        result = conn.execute(query.where(condition))
+        columns = _PrefixedColumns(result.keys())
+        for row in result:
+            source_fk_val = row[0]
+            target_data = columns.extract(row, "__target__")
             pk_val = target_data.get(target_pk_name)
             if pk_val not in target_cache:
                 target_cache[pk_val] = _fast_construct(target_type, target_data)
@@ -2632,7 +2655,8 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
         elif _has_join_relationships(rels):
             query = _apply_pagination(_build_joined_query(klass, where=where, order_by=order_by))
             with _execute_load(conn, query, stream=stream) as result:
-                results = [_hydrate_row(klass, row_dict) for row_dict in _row_dicts(result)]
+                columns = _PrefixedColumns(result.keys())
+                results = [_hydrate_row(klass, row, columns) for row in result]
         elif rels:
             query = sa_select(klass.__table__)
             if where is not None:
@@ -2687,10 +2711,12 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
             result = _fast_construct(klass, flat_row)
         elif _has_join_relationships(rels):
             query = _build_joined_query(klass, where=where)
-            row = conn.execute(query).mappings().one_or_none()
+            joined_result = conn.execute(query)
+            columns = _PrefixedColumns(joined_result.keys())
+            row = joined_result.one_or_none()
             if row is None:
                 return None
-            result = _hydrate_row(klass, dict(row))
+            result = _hydrate_row(klass, row, columns)
         elif rels:
             query = sa_select(klass.__table__)
             if where is not None:
