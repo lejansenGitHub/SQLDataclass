@@ -205,6 +205,23 @@ def test_many_to_many_load_shares_one_instance_per_target() -> None:
     assert heroes[2].tags[0] is fast_of_first
 
 
+def test_stream_on_sqlite_loads_like_the_default() -> None:
+    """``stream=True`` streams only on PostgreSQL; on SQLite rows and subtypes come back unchanged."""
+    # --- Arrange ---
+    with _connection() as conn:
+        rows = [
+            {"id": 1, "type": "lpcar", "name": "civic", "doors": 4, "payload": None},
+            {"id": 2, "type": "lptruck", "name": "f150", "doors": None, "payload": 1000.0},
+        ]
+        conn.execute(insert(LpVehicle.__table__), rows)
+
+        # --- Act ---
+        vehicles = LpVehicle.load_all(conn, order_by=LpVehicle.c.id, stream=True)
+
+    # --- Assert ---
+    assert [(type(vehicle), vehicle.name) for vehicle in vehicles] == [(LpCar, "civic"), (LpTruck, "f150")]
+
+
 def test_single_table_inheritance_load_builds_each_row_as_its_subtype() -> None:
     """The ``type`` column selects the class, so each row comes back as LpCar or LpTruck with its own field."""
     # --- Arrange ---

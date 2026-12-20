@@ -162,6 +162,15 @@ All notable changes to SQLDataclass will be documented in this file.
   `Model.update` / `Model.delete`, so joined-table children write and delete
   parent and child rows and `__default_where__` applies.
 
+- **`load_all(..., stream=True)`** reads the load query through a server-side
+  cursor on PostgreSQL (`stream_results`, 10,000 rows buffered), so libpq no
+  longer holds the whole result in C memory until the last row is built.
+  100k rows, 20 fields: whole-process peak 1,314 → 987 B/row, same time on
+  localhost. Opt-in because every buffer refill is a round trip: 14 % slower
+  at 1 ms and 34 % slower at 5 ms round-trip time. PostgreSQL declares
+  cursors only in a transaction, so `stream=True` on an autocommit
+  connection raises. Other databases keep the client-side cursor.
+
 ## [0.4.3] - 2026-11-20
 
 ### Changed

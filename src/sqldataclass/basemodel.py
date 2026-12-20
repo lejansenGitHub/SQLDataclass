@@ -316,13 +316,15 @@ class SQLModel(pydantic.BaseModel):
         def select(cls) -> Any: ...
 
         @classmethod
-        def load_all(
+        def load_all(  # noqa: PLR0913  # mirrors the attached _model_load_all
             cls,
             conn: Connection | None = None,
             where: Any = None,
             order_by: Any = None,
             limit: int | None = None,
             offset: int | None = None,
+            *,
+            stream: bool = False,
         ) -> list[Self]: ...
 
         @classmethod
