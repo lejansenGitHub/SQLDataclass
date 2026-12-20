@@ -16,6 +16,7 @@ Pure data model (no table)::
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from contextvars import ContextVar
 from copy import deepcopy
 from typing import (
@@ -341,5 +342,9 @@ class SQLModel(pydantic.BaseModel):
         def insert(self, conn: Connection | None = None) -> None: ...
 
         def upsert(self, conn: Connection | None = None, *, index_elements: list[str]) -> None: ...
+
+        def update_row(self, conn: Connection | None = None, *, fields: Iterable[str] | None = None) -> bool: ...
+
+        def delete_row(self, conn: Connection | None = None) -> bool: ...
 
         def to_dict(self, *, exclude_keys: frozenset[str] = frozenset()) -> dict[str, Any]: ...

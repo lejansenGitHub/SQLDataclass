@@ -154,6 +154,14 @@ All notable changes to SQLDataclass will be documented in this file.
   `RETURNING` with the row order kept costs about 2.5x the insert time on
   PostgreSQL (100k rows: 726 → 1,815 ms) and 1.8x on SQLite.
 
+- **`instance.update_row()` and `instance.delete_row()`** — write or delete
+  the row of one instance, found by its primary key, without spelling out a
+  `where`. `update_row(fields=...)` limits the update to those columns; by
+  default every column except the primary key and `server_managed` columns
+  is written. Both return `False` when no row has the key and go through
+  `Model.update` / `Model.delete`, so joined-table children write and delete
+  parent and child rows and `__default_where__` applies.
+
 ## [0.4.3] - 2026-11-20
 
 ### Changed

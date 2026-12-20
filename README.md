@@ -880,6 +880,8 @@ All methods accept an optional `conn` parameter. If omitted, a connection is aut
 | `instance.insert(conn=)` | instance | Insert this row (cascading for JTI) |
 | `instance.to_dict(exclude_keys=)` | instance | Flat dict of all column fields |
 | `instance.upsert(conn=, index_elements=)` | instance | PostgreSQL upsert (not supported on JTI children) |
+| `instance.update_row(conn=, fields=)` | instance | Write this instance's columns (or only `fields`) to its row by primary key, returns whether a row matched |
+| `instance.delete_row(conn=)` | instance | Delete this instance's row by primary key, returns whether a row matched |
 | `Model.c` | attribute | Column access for WHERE clauses |
 | `Model.metadata` | attribute | SQLAlchemy MetaData |
 
