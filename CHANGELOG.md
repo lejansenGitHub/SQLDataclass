@@ -2,6 +2,16 @@
 
 All notable changes to SQLDataclass will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **`Field(ondelete=...)`** sets the `ON DELETE` action of the field's foreign
+  key constraint, e.g. `Field(foreign_key="teams.id", ondelete="CASCADE")` or
+  `"SET NULL"`. The database enforces it, so deleting a parent removes or
+  detaches its children without loading them. Works with a string target and
+  a column object target; `ondelete` without `foreign_key` raises `ValueError`.
+
 ## [0.4.3] - 2026-11-20
 
 ### Changed

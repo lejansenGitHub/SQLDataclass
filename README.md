@@ -536,6 +536,7 @@ class User(SQLDataclass, table=True):
 | `index` | `bool` | Create database index |
 | `unique` | `bool` | Add unique constraint |
 | `foreign_key` | `str \| Column` | Foreign key reference, as `"users.id"` or a column object such as `User.c.id` |
+| `ondelete` | `str` | `ON DELETE` action of the foreign key, e.g. `"CASCADE"` or `"SET NULL"`, enforced by the database |
 | `nullable` | `bool` | Override nullable inference |
 | `sa_type` | `TypeEngine` | Override SQLAlchemy column type |
 | `server_default` | `str` | SQL expression for DB-generated default (e.g. `"NOW()"`) |

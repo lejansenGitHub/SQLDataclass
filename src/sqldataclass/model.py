@@ -249,10 +249,17 @@ class SAColumnInfo:
     column: bool = True
     unique: bool = False
     foreign_key: str | Column[Any] | None = None
+    ondelete: str | None = None
     sa_type: Any = None
     server_default: Any = None
     sa_column_kwargs: dict[str, Any] | None = None
     server_managed: bool = False  # True ⇒ never write from Python; read back via RETURNING
+
+    def __post_init__(self) -> None:
+        """Reject an ``ondelete`` action without the foreign key it belongs to."""
+        if self.ondelete is not None and self.foreign_key is None:
+            msg = "Field(ondelete=...) needs foreign_key=..., it is the ON DELETE action of that constraint"
+            raise ValueError(msg)
 
 
 def _get_sa_info(field_info: FieldInfo) -> SAColumnInfo | None:
@@ -333,6 +340,7 @@ def Field(  # noqa: PLR0913  # many parameters required for SA column mapping
     index: bool = False,
     unique: bool = False,
     foreign_key: str | Column[Any] | None = None,
+    ondelete: str | None = None,
     sa_type: Any = None,
     server_default: Any = None,
     sa_column_kwargs: dict[str, Any] | None = None,
@@ -356,7 +364,9 @@ def Field(  # noqa: PLR0913  # many parameters required for SA column mapping
     Accepts all pydantic ``Field()`` parameters plus SA column parameters
     (``primary_key``, ``index``, ``unique``, ``foreign_key``, ``sa_type``).
     ``foreign_key`` takes a ``"table.column"`` string or a column object such
-    as ``Team.c.id``, which also carries the target's schema.
+    as ``Team.c.id``, which also carries the target's schema. ``ondelete``
+    (e.g. ``"CASCADE"``, ``"SET NULL"``) becomes the constraint's ``ON DELETE``
+    action, enforced by the database.
     """
     sa_info = SAColumnInfo(
         primary_key=primary_key,
@@ -364,6 +374,7 @@ def Field(  # noqa: PLR0913  # many parameters required for SA column mapping
         index=index,
         unique=unique,
         foreign_key=foreign_key,
+        ondelete=ondelete,
         sa_type=sa_type,
         server_default=server_default,
         sa_column_kwargs=sa_column_kwargs,
@@ -536,7 +547,7 @@ def _build_sa_column(
     # Positional args
     col_args: list[Any] = [field_name, col_type]
     if sa_info.foreign_key is not None:
-        col_args.append(ForeignKey(sa_info.foreign_key))
+        col_args.append(ForeignKey(sa_info.foreign_key, ondelete=sa_info.ondelete))
 
     # Keyword args
     col_kwargs: dict[str, Any] = {
