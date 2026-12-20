@@ -47,7 +47,7 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from enum import StrEnum
 from functools import lru_cache
-from itertools import groupby
+from itertools import groupby, pairwise
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -906,30 +906,25 @@ def _has_join_relationships(relationships: dict[str, _ResolvedRelationship]) -> 
     return any(rel.kind in ("many_to_one", "discriminated", "polymorphic_fk") for rel in relationships.values())
 
 
+def _row_tables(cls: Any) -> tuple[Table, ...]:
+    """The tables a row of *cls* is stored in: a joined-table child's ancestors (root first) and its own table."""
+    return (*getattr(cls, "__jti_ancestor_tables__", ()), cls.__table__)
+
+
+def _row_from_and_columns(cls: Any) -> tuple[Any, list[Column[Any]]]:
+    """The FROM of *cls*'s rows (its ``_row_tables`` joined on the primary key) and their columns, that key once."""
+    tables = _row_tables(cls)
+    joined: Any = tables[0]
+    columns = list(tables[0].columns)
+    for previous, table in pairwise(tables):
+        joined = joined.join(table, list(previous.primary_key.columns)[0] == list(table.primary_key.columns)[0])
+        columns.extend(column for column in table.columns if not column.primary_key)
+    return joined, columns
+
+
 def _build_jti_query(cls: Any, where: Any = None, order_by: Any = None) -> Any:
-    """Build a SELECT that JOINs a JTI child through its full ancestor chain.
-
-    Returns a flat result set with all ancestor + child columns (excluding
-    duplicate PK columns since they all equal the root PK).
-    """
-    child_table: Table = cls.__table__
-    ancestor_tables: tuple[Table, ...] = cls.__jti_ancestor_tables__
-
-    # Columns: root table first, then each intermediate's non-PK, then leaf's non-PK
-    root = ancestor_tables[0]
-    columns = list(root.columns)
-    for ancestor in ancestor_tables[1:]:
-        columns.extend(col for col in ancestor.columns if not col.primary_key)
-    columns.extend(col for col in child_table.columns if not col.primary_key)
-
-    # Chain JOINs: root → ancestor1 → ancestor2 → ... → child
-    all_tables = (*ancestor_tables, child_table)
-    joined: Any = all_tables[0]
-    for i in range(1, len(all_tables)):
-        prev_pk = list(all_tables[i - 1].primary_key.columns)[0]
-        curr_pk = list(all_tables[i].primary_key.columns)[0]
-        joined = joined.join(all_tables[i], prev_pk == curr_pk)
-
+    """Build a SELECT of a JTI child's rows, joined through its full ancestor chain (see ``_row_from_and_columns``)."""
+    joined, columns = _row_from_and_columns(cls)
     query = sa_select(*columns).select_from(joined)
     if where is not None:
         query = query.where(where)
@@ -947,17 +942,17 @@ def _build_joined_query(  # noqa: PLR0912  # branches scale with relationship ki
     separate queries in ``_populate_collections``, not via JOINs. The first join
     of a table stays unaliased, so ``where=Team.c.name == ...`` filters it; a
     table already in the FROM (self-reference, second relationship to it) is
-    joined through a per-field alias.
+    joined through a per-field alias. A joined-table child's rows come from its ancestor chain, and each
+    relationship joins from the table that declares it.
     """
-    base_table: Table = cls.__table__
+    base_from, base_columns = _row_from_and_columns(cls)
 
-    # Label base table columns with prefix to avoid name collisions
-    labeled: list[Any] = [c.label(f"__base__{c.name}") for c in base_table.columns]
+    # Label base columns with prefix to avoid name collisions
+    labeled: list[Any] = [c.label(f"__base__{c.name}") for c in base_columns]
 
     # Build join chain — only for scalar relationships (many-to-one, discriminated,
     # polymorphic-FK).
-    base_from: Any = base_table
-    joined_tables: set[Table] = {base_table}
+    joined_tables: set[Table] = set(_row_tables(cls))
     for field_name, rel in relationships.items():
         if rel.kind in ("one_to_many", "many_to_many"):
             continue  # loaded separately
@@ -979,7 +974,7 @@ def _build_joined_query(  # noqa: PLR0912  # branches scale with relationship ki
                 target_alias = target_table.alias(f"{field_name}__{local_fk_name}")
                 prefix = f"__{field_name}__{local_fk_name}__"
                 labeled.extend(c.label(f"{prefix}{c.name}") for c in target_alias.columns)
-                local_col = base_table.c[local_fk_name]
+                local_col = rel.source_table.c[local_fk_name]
                 base_from = base_from.outerjoin(
                     target_alias,
                     local_col == target_alias.c[pk_name],
@@ -999,7 +994,7 @@ def _build_joined_query(  # noqa: PLR0912  # branches scale with relationship ki
             prefix = f"__{field_name}__{target_table.name}__"
             labeled.extend(c.label(f"{prefix}{c.name}") for c in target_from.columns)
 
-            join_cond = _find_fk_join_condition(base_table, target_table, target_from, rel)
+            join_cond = _find_fk_join_condition(rel.source_table, target_table, target_from, rel)
             if join_cond is not None:
                 if rel.join_type is JoinType.INNER:
                     base_from = base_from.join(target_from, join_cond)
@@ -2706,13 +2701,9 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
                 q = q.offset(offset)
             return q
 
-        is_jti = getattr(klass, "__sqldataclass_is_jti_child__", False)
         rels: dict[str, _ResolvedRelationship] = getattr(klass, "__relationships__", {})
 
-        if is_jti:
-            query = _apply_pagination(_build_jti_query(klass, where=where, order_by=order_by))
-            results = _load_all(conn, query, klass, stream=stream)
-        elif _has_join_relationships(rels):
+        if _has_join_relationships(rels):
             query = _apply_pagination(
                 _build_joined_query(klass, selected_relationships, where=where, order_by=order_by)
             )
@@ -2722,6 +2713,9 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
                 results = [
                     _hydrate_row(klass, row, columns, targets_by_class, selected_relationships) for row in result
                 ]
+        elif getattr(klass, "__sqldataclass_is_jti_child__", False):
+            query = _apply_pagination(_build_jti_query(klass, where=where, order_by=order_by))
+            results = _load_all(conn, query, klass, stream=stream)
         elif rels:
             query = sa_select(klass.__table__)
             if where is not None:
@@ -2770,16 +2764,9 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
                     relationships=relationships,
                 )
 
-        is_jti = getattr(klass, "__sqldataclass_is_jti_child__", False)
         rels: dict[str, _ResolvedRelationship] = getattr(klass, "__relationships__", {})
 
-        if is_jti:
-            query = _build_jti_query(klass, where=where)
-            flat_row = _fetch_one(conn, query)
-            if flat_row is None:
-                return None
-            result = _fast_construct(klass, flat_row)
-        elif _has_join_relationships(rels):
+        if _has_join_relationships(rels):
             query = _build_joined_query(klass, selected_relationships, where=where)
             joined_result = conn.execute(query)
             columns = _PrefixedColumns(joined_result.keys())
@@ -2787,6 +2774,12 @@ def _attach_convenience_methods(cls: Any) -> None:  # noqa: PLR0915  # attaches 
             if row is None:
                 return None
             result = _hydrate_row(klass, row, columns, {}, selected_relationships)
+        elif getattr(klass, "__sqldataclass_is_jti_child__", False):
+            query = _build_jti_query(klass, where=where)
+            flat_row = _fetch_one(conn, query)
+            if flat_row is None:
+                return None
+            result = _fast_construct(klass, flat_row)
         elif rels:
             query = sa_select(klass.__table__)
             if where is not None:
