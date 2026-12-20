@@ -4,10 +4,12 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 from pydantic import field_validator
-from sqlalchemy import MetaData, create_engine, insert
+from pydantic.dataclasses import dataclass as pydantic_dataclass
+from sqlalchemy import MetaData, create_engine, insert, select, update
 from sqlalchemy.engine import Connection
 
 from sqldataclass import Field, Relationship, SQLDataclass, SQLModel
+from sqldataclass.query import load_all
 
 
 class LpTag(SQLDataclass, table=True):
@@ -80,12 +82,102 @@ class LpStrippedModelHero(SQLModel, table=True):
         return name.strip()
 
 
+# Aliased fields: the column is named after the field, the alias is the external (JSON) name.
+
+
+class LpProfile(SQLDataclass, table=True):
+    __tablename__ = "lp_profiles"
+    id: int | None = Field(default=None, primary_key=True)
+    display_name: str = Field(default="", alias="displayName")
+
+
+class LpTeam(SQLDataclass, table=True):
+    __tablename__ = "lp_teams"
+    id: int | None = Field(default=None, primary_key=True)
+    team_name: str = Field(default="", alias="teamName")
+    members: list["LpMember"] = Relationship(back_populates="team")
+
+
+class LpMember(SQLDataclass, table=True):
+    __tablename__ = "lp_members"
+    id: int | None = Field(default=None, primary_key=True)
+    nick_name: str = Field(default="", alias="nickName")
+    team_id: int | None = Field(default=None, foreign_key="lp_teams.id")
+    team: LpTeam | None = Relationship(back_populates="members")
+
+
+class LpBadge(SQLDataclass, table=True):
+    __tablename__ = "lp_badges"
+    id: int | None = Field(default=None, primary_key=True)
+    badge_label: str = Field(default="", alias="badgeLabel")
+
+
+class LpMemberBadgeLink(SQLDataclass, table=True):
+    __tablename__ = "lp_member_badge_links"
+    id: int | None = Field(default=None, primary_key=True)
+    member_id: int = Field(foreign_key="lp_badge_holders.id")
+    badge_id: int = Field(foreign_key="lp_badges.id")
+
+
+class LpBadgeHolder(SQLDataclass, table=True):
+    __tablename__ = "lp_badge_holders"
+    id: int | None = Field(default=None, primary_key=True)
+    badges: list[LpBadge] = Relationship(link_model=LpMemberBadgeLink)
+
+
+class LpAnimal(SQLDataclass, table=True):
+    __tablename__ = "lp_animals"
+    __discriminator__ = "kind"
+    id: int | None = Field(default=None, primary_key=True)
+    kind: str = ""
+
+
+class LpDog(LpAnimal):
+    pet_name: str = Field(default="", alias="petName")
+
+
+class LpPerson(SQLDataclass, table=True):
+    __tablename__ = "lp_persons"
+    id: int | None = Field(default=None, primary_key=True)
+    name: str = ""
+
+
+class LpEmployee(LpPerson, table=True):
+    __tablename__ = "lp_employees"
+    badge_code: str = Field(default="", alias="badgeCode")
+
+
+@pydantic_dataclass
+class LpLabelled:
+    """Not a table: a query labels its column with the alias."""
+
+    display: str = Field(default="", alias="displayName")
+
+
+class LpCounter(SQLDataclass, table=True):
+    __tablename__ = "lp_counters"
+    id: int | None = Field(default=None, primary_key=True)
+    hits: int = Field(default=0, init=False)
+
+
 @contextmanager
 def _connection() -> Iterator[Connection]:
     """Connection to a fresh in-memory database; the engine is disposed afterwards."""
     engine = create_engine("sqlite:///:memory:")
     tables = [LpTag.__table__, LpHero.__table__, LpHeroTagLink.__table__, LpVehicle.__table__, LpStrippedHero.__table__]
-    SQLDataclass.metadata.create_all(engine, tables=tables)
+    aliased_tables = [
+        LpProfile.__table__,
+        LpTeam.__table__,
+        LpMember.__table__,
+        LpBadge.__table__,
+        LpBadgeHolder.__table__,
+        LpMemberBadgeLink.__table__,
+        LpAnimal.__table__,
+        LpPerson.__table__,
+        LpEmployee.__table__,
+        LpCounter.__table__,
+    ]
+    SQLDataclass.metadata.create_all(engine, tables=[*tables, *aliased_tables])
     _sqlmodel_metadata.create_all(engine)
     try:
         with engine.connect() as conn:
@@ -179,3 +271,116 @@ def test_loaded_sqlmodel_behaves_like_a_constructed_one() -> None:
     assert hero.model_copy(update={"name": "copy"}).name == "copy"
     hero.name = "renamed"
     assert hero.name == "renamed"
+
+
+def test_aliased_field_loads_through_load_all_and_load_one() -> None:
+    """Insert stores ``display_name`` under its field name; both loads must read it back (positional and dict path)."""
+    # --- Arrange ---
+    with _connection() as conn:
+        LpProfile(id=1, displayName="ann").insert(conn)
+
+        # --- Act ---
+        loaded_all = LpProfile.load_all(conn)
+        loaded_one = LpProfile.load_one(conn, where=LpProfile.c.id == 1)
+
+    # --- Assert ---
+    assert loaded_all == [LpProfile(id=1, displayName="ann")]
+    assert loaded_one == LpProfile(id=1, displayName="ann")
+
+
+def test_aliased_field_loads_from_a_column_subset() -> None:
+    """Without ``id`` in the SELECT, ``display_name`` goes by keyword and must be accepted under its name."""
+    # --- Arrange ---
+    with _connection() as conn:
+        LpProfile(id=1, displayName="ann").insert(conn)
+
+        # --- Act ---
+        profiles = load_all(conn, select(LpProfile.c.display_name), LpProfile)
+
+    # --- Assert ---
+    assert profiles == [LpProfile(id=None, displayName="ann")]
+
+
+def test_aliased_fields_load_through_relationships() -> None:
+    """One-to-many children, a many-to-one target and many-to-many targets each go through their own load path."""
+    # --- Arrange ---
+    with _connection() as conn:
+        LpTeam(id=1, teamName="owls").insert(conn)
+        LpMember(id=1, nickName="ann", team_id=1).insert(conn)
+        LpBadgeHolder(id=1).insert(conn)
+        LpBadge(id=1, badgeLabel="gold").insert(conn)
+        LpMemberBadgeLink(id=1, member_id=1, badge_id=1).insert(conn)
+
+        # --- Act ---
+        team = LpTeam.load_all(conn)[0]
+        member = LpMember.load_one(conn, where=LpMember.c.id == 1)
+        holder = LpBadgeHolder.load_all(conn)[0]
+
+    # --- Assert ---
+    assert team.team_name == "owls"
+    assert [child.nick_name for child in team.members] == ["ann"]
+    assert member is not None
+    assert member.team is not None
+    assert member.team.team_name == "owls"
+    assert [badge.badge_label for badge in holder.badges] == ["gold"]
+
+
+def test_aliased_field_of_a_single_table_child_keeps_its_value() -> None:
+    """STI children ignore unknown input, so an unread ``pet_name`` used to load silently as its default."""
+    # --- Arrange ---
+    with _connection() as conn:
+        LpDog(id=1, petName="rex").insert(conn)
+
+        # --- Act ---
+        through_base = LpAnimal.load_all(conn)
+        through_child = LpDog.load_all(conn)
+
+    # --- Assert ---
+    assert through_base == [LpDog(id=1, kind="lpdog", petName="rex")]
+    assert through_child == [LpDog(id=1, kind="lpdog", petName="rex")]
+
+
+def test_aliased_field_of_a_joined_table_child_loads() -> None:
+    """The JTI child reads its own table joined to the parent's; ``badge_code`` comes from the child table."""
+    # --- Arrange ---
+    with _connection() as conn:
+        LpEmployee(id=1, name="bob", badgeCode="E7").insert(conn)
+
+        # --- Act ---
+        loaded_all = LpEmployee.load_all(conn)
+        loaded_one = LpEmployee.load_one(conn, where=LpEmployee.c.id == 1)
+
+    # --- Assert ---
+    assert loaded_all == [LpEmployee(id=1, name="bob", badgeCode="E7")]
+    assert loaded_one == LpEmployee(id=1, name="bob", badgeCode="E7")
+
+
+def test_query_labelled_with_the_alias_still_loads() -> None:
+    """``load_all`` takes any pydantic dataclass; a row keyed by the alias must keep working."""
+    # --- Arrange ---
+    with _connection() as conn:
+        LpProfile(id=1, displayName="ann").insert(conn)
+        query = select(LpProfile.c.display_name.label("displayName"))
+
+        # --- Act ---
+        labelled = load_all(conn, query, LpLabelled)
+
+    # --- Assert ---
+    assert labelled == [LpLabelled(displayName="ann")]
+
+
+def test_init_false_column_loads_its_stored_value() -> None:
+    """``hits`` is no ``__init__`` argument but a column; loading must keep the stored 5 instead of the default."""
+    # --- Arrange ---
+    with _connection() as conn:
+        LpCounter(id=1).insert(conn)
+        conn.execute(update(LpCounter.__table__).values(hits=5))
+
+        # --- Act ---
+        loaded_all = LpCounter.load_all(conn)
+        loaded_one = LpCounter.load_one(conn, where=LpCounter.c.id == 1)
+
+    # --- Assert ---
+    assert [counter.hits for counter in loaded_all] == [5]
+    assert loaded_one is not None
+    assert loaded_one.hits == 5
