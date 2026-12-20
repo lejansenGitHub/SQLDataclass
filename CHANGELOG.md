@@ -40,6 +40,14 @@ All notable changes to SQLDataclass will be documented in this file.
 - **`insert_many()` and `upsert()` set the single-table discriminator** — the
   rows were written with an empty discriminator, so `Child.load_all()` never
   returned them.
+- **`insert_many()` writes every row's values** — rows leave out None for
+  the primary key and server-default columns, but the bulk INSERT took its
+  columns from the first row: `[Hero(name="a"), Hero(id=100, status="approved")]`
+  stored the second row with a generated id and the default status, and the
+  reverse order raised "A value is required for bind parameter 'id'". Each run
+  of rows with the same columns now gets its own statement. Joined-table
+  inheritance `insert_many()` wrote explicit NULL into server-default columns
+  where `insert()` let the database fill them; both now share one path.
 
 - **Models build their tables on Python 3.14** — on CPython 3.14 a model module
   without `from __future__ import annotations` produced a table without
